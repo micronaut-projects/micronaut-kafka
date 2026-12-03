@@ -144,9 +144,10 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
     private static final List<String> NOT_ADMIN_PROPERTIES = List.of("embedded", "consumers", "producers", "streams");
 
     /**
-     * A fully qualified class name: a value of the configuration that Kafka may load as a class.
+     * A fully qualified class name: a value of the configuration that Kafka may load as a class. Possessive, so that a
+     * long value does not overflow the stack.
      */
-    private static final Pattern CLASS_NAME = Pattern.compile("(?:[\\p{L}_$][\\p{L}\\p{N}_$]*\\.)+[\\p{L}_$][\\p{L}\\p{N}_$]*");
+    private static final Pattern CLASS_NAME = Pattern.compile("(?:[\\p{L}_$][\\p{L}\\p{N}_$]*+\\.)++[\\p{L}_$][\\p{L}\\p{N}_$]*+");
 
     private final BeanContext beanContext;
 
