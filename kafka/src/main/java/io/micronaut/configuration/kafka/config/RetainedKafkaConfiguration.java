@@ -39,7 +39,7 @@ import java.util.Properties;
  * is only exposed under its own type, so that nothing that asks for a Kafka configuration sees it.</p>
  *
  * @author graemerocher
- * @since 6.3.0
+ * @since 6.4.0
  */
 @Internal
 @DevelopmentActive

@@ -77,7 +77,7 @@ import java.util.Set;
  * that received one is a dependent of it, which recreating it would destroy along with its watches.</p>
  *
  * @author graemerocher
- * @since 6.3.0
+ * @since 6.4.0
  */
 @Internal
 @Context
