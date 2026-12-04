@@ -1,5 +1,7 @@
 plugins {
     id("io.micronaut.build.internal.java-base")
+    // its tests drive the development reloaders, so their coverage counts in the aggregated report Sonar reads
+    id("io.micronaut.build.internal.quality-checks")
 }
 
 tasks.withType<Test>().configureEach {
