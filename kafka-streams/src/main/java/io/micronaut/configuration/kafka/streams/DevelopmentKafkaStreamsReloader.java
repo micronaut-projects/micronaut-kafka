@@ -22,7 +22,6 @@ import io.micronaut.context.ConfigurableBeanContext;
 import io.micronaut.context.WatchableBeanContext;
 import io.micronaut.context.annotation.Context;
 import io.micronaut.context.env.DevelopmentActive;
-import io.micronaut.context.reload.ClassChange;
 import io.micronaut.context.reload.ClassChangeEvent;
 import io.micronaut.context.reload.ReloadStrategy;
 import io.micronaut.context.watch.BeanDefinitionChange;
@@ -42,10 +41,8 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Rebuilds the Kafka Streams in development mode when the code their topology was built from changed. It exists only
@@ -118,38 +115,56 @@ final class DevelopmentKafkaStreamsReloader {
     }
 
     /**
-     * The classes a topology is built from, as the context was compiled: the declaring factory of a topology bean,
-     * or its type, and the beans either received, as the dependency graph records them, such as a bean the factory
-     * delegates the topology to. A change applied in place cannot change the definitions, so they name the classes
-     * the running topology was built from.
+     * Whether the change touches what a topology is built from, as the context was compiled: a topology bean, its
+     * declaring factory, and the beans either received, as the dependency graph records them, such as a bean the
+     * factory delegates the topology to. {@link ClassChangeEvent#affectsDefinition(BeanDefinition)} tells each, so
+     * that a superclass whose inherited method a factory calls counts as well as the factory. A change applied in place
+     * cannot change the definitions, so they are those the running topology was built from.
+     *
+     * @param change The change
+     * @return Whether the running topology was built from a class of the change
      */
-    private Set<String> topologyClasses() {
-        Set<String> classes = new HashSet<>();
+    private boolean affectsTopology(ClassChangeEvent change) {
         BeanDependencyGraph graph = beanContext instanceof ConfigurableBeanContext configurable ? configurable.findDependencyGraph().orElse(null) : null;
         for (Class<?> type : TOPOLOGY_TYPES) {
             for (BeanDefinition<?> definition : beanContext.getBeanDefinitions(type)) {
-                addBuiltFrom(classes, definition, graph);
-                definition.getDeclaringType().ifPresent(declaring -> {
-                    classes.add(declaring.getName());
-                    if (graph != null) {
-                        for (BeanDefinition<?> factory : beanContext.getBeanDefinitions(declaring)) {
-                            addBuiltFrom(classes, factory, graph);
-                        }
-                    }
-                });
+                if (builtFrom(change, definition, graph) || factoryBuiltFrom(change, definition, graph)) {
+                    return true;
+                }
             }
         }
-        return classes;
+        return false;
     }
 
-    private static void addBuiltFrom(Set<String> classes, BeanDefinition<?> definition, @Nullable BeanDependencyGraph graph) {
-        classes.add(definition.getBeanType().getName());
-        if (graph != null) {
-            for (BeanDefinition<?> dependency : graph.transitiveDependenciesOf(definition)) {
-                classes.add(dependency.getBeanType().getName());
-                dependency.getDeclaringType().ifPresent(declaring -> classes.add(declaring.getName()));
+    /**
+     * Whether the factory that declares a topology bean, or a bean the factory received, is built from a class of the
+     * change.
+     */
+    private boolean factoryBuiltFrom(ClassChangeEvent change, BeanDefinition<?> definition, @Nullable BeanDependencyGraph graph) {
+        Class<?> declaring = definition.getDeclaringType().orElse(null);
+        if (declaring == null || graph == null) {
+            return false;
+        }
+        for (BeanDefinition<?> factory : beanContext.getBeanDefinitions(declaring)) {
+            if (builtFrom(change, factory, graph)) {
+                return true;
             }
         }
+        return false;
+    }
+
+    private static boolean builtFrom(ClassChangeEvent change, BeanDefinition<?> definition, @Nullable BeanDependencyGraph graph) {
+        if (change.affectsDefinition(definition)) {
+            return true;
+        }
+        if (graph != null) {
+            for (BeanDefinition<?> dependency : graph.transitiveDependenciesOf(definition)) {
+                if (change.affectsDefinition(dependency)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -258,12 +273,8 @@ final class DevelopmentKafkaStreamsReloader {
                 rebuild("a reload retired a classloader");
                 return;
             }
-            Set<String> topologyClasses = topologyClasses();
-            for (ClassChange classChange : change.changes()) {
-                if (topologyClasses.contains(classChange.className())) {
-                    rebuild(classChange.className() + " changed");
-                    return;
-                }
+            if (affectsTopology(change)) {
+                rebuild("a class a topology is built from changed");
             }
         }
 
