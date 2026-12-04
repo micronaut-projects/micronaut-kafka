@@ -33,6 +33,7 @@ kafkaApplications:
   kafkaMetrics: Kafka Metrics
   kafkaTracing: Kafka Distributed Tracing
   kafkaNewTopics: Creating New Topics
+  kafkaDevelopmentMode: Development Mode
   kafkaDisabled: Disabling Micronaut-Kafka
 kafkaStreams:
   title: Kafka Streams
