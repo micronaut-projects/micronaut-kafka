@@ -147,15 +147,15 @@ class KafkaReloadTest {
             assertTopicsListed(adminClient);
             adminClient = null;
 
-            // the retired consumer left the group as its context stopped: the group settles on the one member of the
-            // new generation well before the 45 second session timeout would have evicted a consumer that did not leave
-            awaitTrue("the group has the one member of the second generation", () -> members(admin) == 1 && consumerThreads() <= 1);
-            long settled = Duration.ofNanos(System.nanoTime() - reloadStart).toMillis();
-            assertTrue(settled < 30_000, "the group settled in " + settled + " ms");
-            System.out.println("The consumer group settled on the second generation " + settled + " ms after the reload started");
-
+            // the retired consumer left the group as its context stopped: the second generation gets the partition and
+            // consumes well before the 45 second session timeout would have evicted a consumer that did not leave. The
+            // time runs to the record the second generation received, as the broker may still list the retired member
             producer.send(new ProducerRecord<>(TOPIC, "two")).get();
             awaitTrue("the second generation consumes", () -> received(harness.context()).contains("second two"));
+            long settled = Duration.ofNanos(System.nanoTime() - reloadStart).toMillis();
+            assertTrue(settled < 30_000, "the second generation consumed " + settled + " ms after the reload started");
+            System.out.println("The second generation consumed a record " + settled + " ms after the reload started");
+            awaitTrue("the group has the one member of the second generation", () -> members(admin) == 1 && consumerThreads() <= 1);
             assertFalse(received(harness.context()).contains("first two"));
             ReloadTck.assertFollowsReload(harness, KafkaReloadTest::listener);
 
