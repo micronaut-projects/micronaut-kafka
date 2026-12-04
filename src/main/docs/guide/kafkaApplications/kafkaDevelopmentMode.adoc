@@ -1,0 +1,11 @@
+In development mode (`./gradlew mnDev` or `mvn mn:dev`), Micronaut Kafka follows the changes of the application without a restart where it can.
+
+*Consumers.* A change of a `@KafkaListener` class applied in place, or a listener bean definition added or removed, recreates the changed listener beans and the processor that runs the consumers. The processor has no way to stop the consumers of one bean, so editing a single listener restarts *every* consumer of the application. Each consumer leaves its group as it stops, so the group rebalances, once for each restart; consumers of the same group in other processes see that rebalance too.
+
+A change of a serializer, deserializer, serde, serde registry, a factory that produces one of these, or a `@KafkaClient`, recreates the serde and producer registries, the clients, and the processor, so the consumers restart as well. A serde bean the change built, such as the product of a changed factory method, is recreated first, so that the registries receive the new one.
+
+*Streams.* A Kafka Streams topology is built once, so a change applied in place of a class it is built from closes the streams, leaving their groups, and builds them again. These classes are a `KStream`, `KTable` or `GlobalKTable` bean, the factory that declares it, their superclasses, and the beans either received, such as a bean a factory delegates the topology to. A topology bean definition added or removed rebuilds the streams too.
+
+*Restarts.* A change that restarts the application, such as a change of configuration under `kafka`, builds new consumers and streams in the new context, after the old ones leave their groups.
+
+*Admin client.* The admin client is retained across a restart, with its connections, until a change under `kafka` releases it. In development mode it is built from the properties under `kafka` as they are configured, not from the `KafkaDefaultConfiguration` bean, so a bean that replaces that configuration, or a listener that changes it, does not reach the admin client. It is not retained while its configuration names a class of the application, such as a metric reporter or a SASL callback handler, which would keep the previous version of the application running.
