@@ -260,8 +260,26 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
             restartConsumers(true, List.of(), "a reload retired a classloader");
             return;
         }
-        boolean typeCaches = false;
         List<String> listeners = new ArrayList<>();
+        boolean classesTouchTypeCaches = collectChangedClasses(change, listeners);
+        boolean definitionsTouchTypeCaches = collectChangedDefinitions(change, listeners);
+        boolean typeCaches = classesTouchTypeCaches || definitionsTouchTypeCaches;
+        // a change that touches none of these needs nothing: a module that recreated a bean the processor received,
+        // such as a JSON mapper, destroyed the processor with it, and the context created it again and restarted it
+        if (typeCaches || !listeners.isEmpty()) {
+            restartConsumers(typeCaches, listeners, typeCaches ? "a serde or a Kafka client changed" : listeners + " changed");
+        }
+    }
+
+    /**
+     * Adds the changed classes that are listeners, as the new classloader defines them.
+     *
+     * @param change The change
+     * @param listeners The listener classes, added to
+     * @return Whether a changed class is a serde or a Kafka client
+     */
+    private static boolean collectChangedClasses(ClassChangeEvent change, List<String> listeners) {
+        boolean typeCaches = false;
         for (ClassChange classChange : change.changes()) {
             String className = classChange.className();
             Class<?> type = load(className, change.newLoader());
@@ -272,7 +290,19 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
                 typeCaches = true;
             }
         }
-        // what the beans were as the context was compiled: a change applied in place leaves the definitions as they were
+        return typeCaches;
+    }
+
+    /**
+     * Adds the listeners among the definitions the change touches, as the beans were when the context was compiled: a
+     * change applied in place leaves the definitions as they were.
+     *
+     * @param change The change
+     * @param listeners The listener classes, added to
+     * @return Whether a definition the change touches is a serde or a Kafka client
+     */
+    private boolean collectChangedDefinitions(ClassChangeEvent change, List<String> listeners) {
+        boolean typeCaches = false;
         for (BeanDefinition<?> definition : changedDefinitions(change)) {
             String beanType = definition.getBeanType().getName();
             if (declares(definition, KafkaListener.class) && !listeners.contains(beanType)) {
@@ -282,11 +312,7 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
                 typeCaches = true;
             }
         }
-        // a change that touches none of these needs nothing: a module that recreated a bean the processor received,
-        // such as a JSON mapper, destroyed the processor with it, and the context created it again and restarted it
-        if (typeCaches || !listeners.isEmpty()) {
-            restartConsumers(typeCaches, listeners, typeCaches ? "a serde or a Kafka client changed" : listeners + " changed");
-        }
+        return typeCaches;
     }
 
     private static Class<?> load(String className, ClassLoader loader) {
@@ -396,27 +422,10 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
         // beans it finds then; it goes last, recreated already, and so skipped, when a registry it received was
         List<Object> beans = new ArrayList<>();
         if (!listeners.isEmpty()) {
-            Set<String> names = new HashSet<>(listeners);
-            for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(LISTENERS)) {
-                if (names.contains(registration.getBeanDefinition().getBeanType().getName())) {
-                    add(beans, registration.bean());
-                }
-            }
+            addListenerBeans(beans, listeners);
         }
         if (typeCaches) {
-            // the composite received the other serde registries: the first of them destroys it and the processor, and
-            // recreating it before them would restart the consumers once more. Each further custom registry still
-            // does, as the context recreates one bean at a time and has no way to recreate them as a batch
-            for (BeanRegistration<SerdeRegistry> registration : beanContext.getActiveBeanRegistrations(SerdeRegistry.class)) {
-                if (!(registration.bean() instanceof CompositeSerdeRegistry)) {
-                    add(beans, registration.bean());
-                }
-            }
-            for (Class<?> type : TYPE_CACHES) {
-                for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(type)) {
-                    add(beans, registration.bean());
-                }
-            }
+            addTypeCacheBeans(beans);
         }
         for (BeanRegistration<KafkaConsumerProcessor> registration : beanContext.getActiveBeanRegistrations(KafkaConsumerProcessor.class)) {
             add(beans, registration.bean());
@@ -429,6 +438,42 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
             // false for a bean destroyed with one recreated before it, and for all of them in a context that does
             // not track bean dependencies: they are kept, and the consumers keep running until a restart
             context.recreate(bean);
+        }
+    }
+
+    /**
+     * Takes the listener beans of the changed listener classes.
+     *
+     * @param beans The beans to recreate, added to
+     * @param listeners The listener classes that changed
+     */
+    private void addListenerBeans(List<Object> beans, List<String> listeners) {
+        Set<String> names = new HashSet<>(listeners);
+        for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(LISTENERS)) {
+            if (names.contains(registration.getBeanDefinition().getBeanType().getName())) {
+                add(beans, registration.bean());
+            }
+        }
+    }
+
+    /**
+     * Takes the serde registries but the composite, then the other type caches.
+     *
+     * @param beans The beans to recreate, added to
+     */
+    private void addTypeCacheBeans(List<Object> beans) {
+        // the composite received the other serde registries: the first of them destroys it and the processor, and
+        // recreating it before them would restart the consumers once more. Each further custom registry still
+        // does, as the context recreates one bean at a time and has no way to recreate them as a batch
+        for (BeanRegistration<SerdeRegistry> registration : beanContext.getActiveBeanRegistrations(SerdeRegistry.class)) {
+            if (!(registration.bean() instanceof CompositeSerdeRegistry)) {
+                add(beans, registration.bean());
+            }
+        }
+        for (Class<?> type : TYPE_CACHES) {
+            for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(type)) {
+                add(beans, registration.bean());
+            }
         }
     }
 
