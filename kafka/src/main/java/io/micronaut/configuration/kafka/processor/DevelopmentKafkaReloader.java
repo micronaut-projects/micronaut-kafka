@@ -74,7 +74,9 @@ import java.util.stream.Stream;
  *     serde registries and the producer registries, as a class change of one does.</li>
  *     <li>A class change applied in place that retires a classloader, or that changes a serializer, a deserializer,
  *     a serde, a serde registry, a factory that produces one of these, or a {@link KafkaClient}, recreates the serde registries and the producer registries,
- *     whose maps are keyed by the classes of the generation that filled them. The beans that received them, the
+ *     whose maps are keyed by the classes of the generation that filled them. A serializer, deserializer or serde bean
+ *     the change built, such as the product of a changed factory method, is recreated first, so that a registry that
+ *     received it is created again with the new one. The beans that received them, the
  *     {@link KafkaClient} advice with its producers and the consumer processor among them, are destroyed with them,
  *     as the dependency graph records.</li>
  *     <li>A class change applied in place that touches none of these recreates nothing.</li>
@@ -126,6 +128,11 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
      * The types of a class whose change makes the serdes and producers built from it stale.
      */
     private static final List<Class<?>> SERDE_TYPES = List.of(Serializer.class, Deserializer.class, Serde.class, SerdeRegistry.class);
+
+    /**
+     * The serde beans a registry may have received: those a change applied in place recreates before the registries.
+     */
+    private static final List<Class<?>> SERDE_PRODUCT_TYPES = List.of(Serializer.class, Deserializer.class, Serde.class);
 
     /**
      * The listener beans: a {@link KafkaListener} or {@link Topic} on the class, or on an executable method.
@@ -267,8 +274,29 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
         // a change that touches none of these needs nothing: a module that recreated a bean the processor received,
         // such as a JSON mapper, destroyed the processor with it, and the context created it again and restarted it
         if (typeCaches || !listeners.isEmpty()) {
-            restartConsumers(typeCaches, listeners, typeCaches ? "a serde or a Kafka client changed" : listeners + " changed");
+            List<Object> serdes = typeCaches ? changedSerdeBeans(change) : List.of();
+            restartConsumers(typeCaches, listeners, serdes, typeCaches ? "a serde or a Kafka client changed" : listeners + " changed");
         }
+    }
+
+    /**
+     * The serializers, deserializers and serdes the context holds that the change built: a serde a factory method
+     * produced was built by the code the change replaced, and the registries recreated after it would receive it as it
+     * was.
+     *
+     * @param change The change
+     * @return The beans, recreated before the registries
+     */
+    private List<Object> changedSerdeBeans(ClassChangeEvent change) {
+        List<Object> beans = new ArrayList<>();
+        for (Class<?> type : SERDE_PRODUCT_TYPES) {
+            for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(type)) {
+                if (change.affectsDefinition(registration.getBeanDefinition())) {
+                    add(beans, registration.bean());
+                }
+            }
+        }
+        return beans;
     }
 
     /**
@@ -414,15 +442,32 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
      * @param reason Why, for the log
      */
     private void restartConsumers(boolean typeCaches, List<String> listeners, String reason) {
+        restartConsumers(typeCaches, listeners, List.of(), reason);
+    }
+
+    /**
+     * Recreates what changed and the consumer processor, as {@link #restartConsumers(boolean, List, String)} does,
+     * and the serdes the change built before the registries.
+     *
+     * @param typeCaches Whether to recreate the serde and producer registries, and the beans that received them
+     * @param listeners The listener classes that changed, whose beans are recreated
+     * @param serdes The serializers, deserializers and serdes the change built, recreated before the registries
+     * @param reason Why, for the log
+     */
+    private void restartConsumers(boolean typeCaches, List<String> listeners, List<Object> serdes, String reason) {
         if (!(beanContext instanceof WatchableBeanContext context)) {
             return;
         }
         // taken first: recreating one destroys the beans that received it, as the graph records them. The listener
         // beans go first, as the processor starts its consumers again as soon as it is recreated, on the listener
-        // beans it finds then; it goes last, recreated already, and so skipped, when a registry it received was
+        // beans it finds then; it goes last, recreated already, and so skipped, when a registry it received was. The
+        // serdes go before the registries, so that a registry that received one is created again with the new one
         List<Object> beans = new ArrayList<>();
         if (!listeners.isEmpty()) {
             addListenerBeans(beans, listeners);
+        }
+        for (Object serde : serdes) {
+            add(beans, serde);
         }
         if (typeCaches) {
             addTypeCacheBeans(beans);

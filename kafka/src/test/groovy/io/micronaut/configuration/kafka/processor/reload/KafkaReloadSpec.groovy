@@ -249,6 +249,28 @@ class KafkaReloadSpec extends Specification {
         context.close()
     }
 
+    void "in development mode an in-place change of a factory that produces a serde recreates the serde before the registry that received it"() {
+        given:
+        ReloadSerdeProductFactory.prefix = 'first'
+        ApplicationContext context = devContext(true, ['spec.serde-product': true])
+        ReloadProductSerdeRegistry registry = context.getBean(ReloadProductSerdeRegistry)
+
+        expect:
+        new String(registry.getSerde(ReloadValue).serializer().serialize(TOPIC, new ReloadValue('x'))) == 'first:x'
+
+        when: 'the factory is redefined in place, and builds its serde differently'
+        ReloadSerdeProductFactory.prefix = 'second'
+        context.publishEvent(classChange([] as Set, [new ClassChange(ReloadSerdeProductFactory.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD))
+        ReloadProductSerdeRegistry recreated = context.getBean(ReloadProductSerdeRegistry)
+
+        then: 'the registry that received the serde is new, and holds the serde the changed factory built'
+        !recreated.is(registry)
+        new String(recreated.getSerde(ReloadValue).serializer().serialize(TOPIC, new ReloadValue('x'))) == 'second:x'
+
+        cleanup:
+        context.close()
+    }
+
     void "in development mode an in-place change of a Kafka client restarts the consumers once"() {
         given:
         ApplicationContext context = devContext(true)
@@ -670,3 +692,43 @@ class ReloadAwareListener implements io.micronaut.configuration.kafka.ConsumerAw
     }
 }
 
+
+class ReloadValue {
+    final String value
+
+    ReloadValue(String value) {
+        this.value = value
+    }
+}
+
+@Factory
+@Requires(property = 'spec.name', value = 'KafkaReloadSpec')
+@Requires(property = 'spec.serde-product')
+class ReloadSerdeProductFactory {
+    // what the factory method builds its serde from: a change of it stands for an edit of the method's code
+    static volatile String prefix = 'first'
+
+    @Singleton
+    org.apache.kafka.common.serialization.Serde<ReloadValue> serde() {
+        String built = prefix
+        Serializer<ReloadValue> serializer = { String topic, ReloadValue data -> (built + ':' + data.value).bytes } as Serializer<ReloadValue>
+        org.apache.kafka.common.serialization.Deserializer<ReloadValue> deserializer = { String topic, byte[] data -> new ReloadValue(new String(data)) } as org.apache.kafka.common.serialization.Deserializer<ReloadValue>
+        return org.apache.kafka.common.serialization.Serdes.serdeFrom(serializer, deserializer)
+    }
+}
+
+@Singleton
+@Requires(property = 'spec.name', value = 'KafkaReloadSpec')
+@Requires(property = 'spec.serde-product')
+class ReloadProductSerdeRegistry implements SerdeRegistry {
+    private final org.apache.kafka.common.serialization.Serde<ReloadValue> serde
+
+    ReloadProductSerdeRegistry(org.apache.kafka.common.serialization.Serde<ReloadValue> serde) {
+        this.serde = serde
+    }
+
+    @Override
+    <T> org.apache.kafka.common.serialization.Serde<T> getSerde(Class<T> type) {
+        return type == ReloadValue ? (org.apache.kafka.common.serialization.Serde<T>) serde : null
+    }
+}
