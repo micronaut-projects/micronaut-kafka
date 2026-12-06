@@ -1,0 +1,87 @@
+/*
+ * Copyright 2017-2026 original authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.micronaut.configuration.kafka.admin;
+
+import io.micronaut.configuration.kafka.config.KafkaDefaultConfiguration;
+import io.micronaut.configuration.kafka.config.RetainedKafkaConfiguration;
+import io.micronaut.context.BeanContext;
+import io.micronaut.context.condition.Condition;
+import io.micronaut.context.condition.ConditionContext;
+import io.micronaut.context.env.DevelopmentMode;
+import io.micronaut.context.event.BeanCreatedEventListener;
+import io.micronaut.core.annotation.Internal;
+import io.micronaut.core.annotation.Introspected;
+import io.micronaut.core.type.Argument;
+import io.micronaut.inject.BeanDefinition;
+import org.jspecify.annotations.Nullable;
+
+import java.util.List;
+
+/**
+ * Whether development mode builds the admin client from the {@link RetainedKafkaConfiguration} and retains it across a
+ * restart. That configuration holds the values under {@code kafka} as they are configured: it is the configuration the
+ * consumers and producers use only while nothing changes the {@link KafkaDefaultConfiguration} bean. A
+ * {@link BeanCreatedEventListener} of that bean, or of a superclass of it, or a bean that replaces it, may give it other
+ * values, such as other bootstrap servers; the admin client is then built from that bean, as outside development
+ * mode, and not retained.
+ *
+ * @author graemerocher
+ * @since 6.4.0
+ */
+@Internal
+@Introspected
+public final class RetainedAdminClientCondition implements Condition {
+
+    @Override
+    public boolean matches(ConditionContext context) {
+        if (!DevelopmentMode.isEnabled(context)) {
+            context.fail("Development mode is not enabled");
+            return false;
+        }
+        String reason = notRetainable(context.getBeanContext());
+        if (reason != null) {
+            context.fail(reason);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Why the admin client cannot be built from the retained configuration, if it cannot.
+     *
+     * @param beanContext The context
+     * @return The reason, or {@code null} when it can
+     */
+    static @Nullable String notRetainable(BeanContext beanContext) {
+        if (beanContext.getBeanDefinitions(RetainedKafkaConfiguration.class).isEmpty()) {
+            return "There is no retained Kafka configuration";
+        }
+        for (BeanDefinition<KafkaDefaultConfiguration> definition : beanContext.getBeanDefinitions(KafkaDefaultConfiguration.class)) {
+            if (definition.getBeanType() != KafkaDefaultConfiguration.class) {
+                return definition.getBeanType().getName() + " replaces the Kafka configuration";
+            }
+        }
+        for (BeanDefinition<BeanCreatedEventListener> listener : beanContext.getBeanDefinitions(BeanCreatedEventListener.class)) {
+            List<Argument<?>> typeArguments = listener.getTypeArguments(BeanCreatedEventListener.class);
+            // a listener of every bean is left out: such a listener is infrastructure, not a change of the configuration
+            Class<?> target = typeArguments.isEmpty() ? Object.class : typeArguments.get(0).getType();
+            if (target != Object.class && target.isAssignableFrom(KafkaDefaultConfiguration.class)) {
+                return listener.getBeanType().getName() + " may change the Kafka configuration";
+            }
+        }
+        return null;
+    }
+}

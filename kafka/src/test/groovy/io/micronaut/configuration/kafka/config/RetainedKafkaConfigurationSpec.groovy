@@ -5,8 +5,13 @@ import io.micronaut.context.ApplicationContext
 import io.micronaut.context.annotation.Factory
 import io.micronaut.context.annotation.Replaces
 import io.micronaut.context.annotation.Requires
+import io.micronaut.context.annotation.Retain
+import io.micronaut.context.env.Environment
+import io.micronaut.context.event.BeanCreatedEvent
+import io.micronaut.context.event.BeanCreatedEventListener
 import io.micronaut.context.env.MapPropertySource
 import io.micronaut.context.env.PropertySource
+import io.micronaut.inject.BeanDefinition
 import jakarta.inject.Singleton
 import org.apache.kafka.clients.admin.Admin
 import org.apache.kafka.clients.admin.AdminClient
@@ -89,6 +94,43 @@ class RetainedKafkaConfigurationSpec extends Specification {
         context.getBeanDefinition(AdminClient).requiredComponents.contains(KafkaDefaultConfiguration)
     }
 
+    void "in development mode, when a listener changes the Kafka configuration, the admin client is built from it and not retained"() {
+        given:
+        context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092',
+                                          'spec.name': 'RetainedKafkaConfigurationSpec.listener', 'micronaut.dev.enabled': true])
+        BeanDefinition<AdminClient> definition = context.getBeanDefinition(AdminClient)
+
+        expect: 'the configuration the consumers and producers use has the bootstrap servers the listener set'
+        context.getBean(KafkaDefaultConfiguration).config['bootstrap.servers'] == 'localhost:19092'
+        context.getBean(RetainedKafkaConfiguration).config['bootstrap.servers'] == 'localhost:9092'
+
+        and: 'the admin client is built from that configuration, as outside development mode, and is not retained'
+        definition.requiredComponents.contains(KafkaDefaultConfiguration)
+        !definition.requiredComponents.contains(RetainedKafkaConfiguration)
+        !definition.hasAnnotation(Retain)
+        context.getBean(AdminClient) != null
+    }
+
+    void "in development mode, when a bean replaces the Kafka configuration, the admin client is built from it and not retained"() {
+        given:
+        context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092',
+                                          'spec.name': 'RetainedKafkaConfigurationSpec.replacement', 'micronaut.dev.enabled': true])
+        BeanDefinition<AdminClient> definition = context.getBeanDefinition(AdminClient)
+
+        expect:
+        context.getBean(KafkaDefaultConfiguration) instanceof ReplacingKafkaConfiguration
+        definition.requiredComponents.contains(KafkaDefaultConfiguration)
+        !definition.hasAnnotation(Retain)
+    }
+
+    void "in development mode, with nothing that changes the Kafka configuration, the admin client is built from the retained one and retained"() {
+        given:
+        context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092', 'micronaut.dev.enabled': true])
+
+        expect:
+        context.getBeanDefinition(AdminClient).hasAnnotation(Retain)
+    }
+
     void "an admin client that replaces the one of the factory replaces it with development mode on or off (dev: #development)"() {
         given:
         context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092',
@@ -111,6 +153,25 @@ class RetainedKafkaConfigurationSpec extends Specification {
         @Replaces(bean = AdminClient, factory = AdminClientFactory)
         Admin replacingAdmin() {
             admin
+        }
+    }
+
+    @Singleton
+    @Requires(property = 'spec.name', value = 'RetainedKafkaConfigurationSpec.listener')
+    static class BootstrapServersListener implements BeanCreatedEventListener<KafkaDefaultConfiguration> {
+        @Override
+        KafkaDefaultConfiguration onCreated(BeanCreatedEvent<KafkaDefaultConfiguration> event) {
+            event.bean.config['bootstrap.servers'] = 'localhost:19092'
+            return event.bean
+        }
+    }
+
+    @Singleton
+    @Replaces(KafkaDefaultConfiguration)
+    @Requires(property = 'spec.name', value = 'RetainedKafkaConfigurationSpec.replacement')
+    static class ReplacingKafkaConfiguration extends KafkaDefaultConfiguration {
+        ReplacingKafkaConfiguration(Environment environment) {
+            super(environment)
         }
     }
 }

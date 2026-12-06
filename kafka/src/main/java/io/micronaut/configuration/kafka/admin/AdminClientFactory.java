@@ -23,7 +23,6 @@ import io.micronaut.context.annotation.Factory;
 import io.micronaut.context.annotation.Requires;
 import io.micronaut.context.annotation.Retain;
 import io.micronaut.context.env.DevelopmentActive;
-import io.micronaut.context.env.DevelopmentInactive;
 import io.micronaut.core.util.StringUtils;
 import org.apache.kafka.clients.admin.AdminClient;
 
@@ -47,14 +46,15 @@ import jakarta.inject.Singleton;
 public class AdminClientFactory {
 
     /**
-     * Creates the admin client, outside development mode.
+     * Creates the admin client from the configuration the consumers and producers use: outside development mode, and in
+     * development mode when something may change that configuration, as {@link EffectiveAdminClientCondition} tells.
      *
      * @param configuration The configuration to use.
      * @return The admin client
      */
     @Bean(preDestroy = "close")
     @Singleton
-    @DevelopmentInactive
+    @Requires(condition = EffectiveAdminClientCondition.class)
     AdminClient adminClient(KafkaDefaultConfiguration configuration) {
         return AdminClient.create(configuration.getConfig());
     }
@@ -62,7 +62,9 @@ public class AdminClientFactory {
     /**
      * Creates the admin client in development mode, where it is retained across a restart, with its connections, until
      * a change under {@code kafka} releases it. It is built from a configuration of its own, as development mode refuses
-     * to retain a bean whose configuration received the environment, as {@link KafkaDefaultConfiguration} does.
+     * to retain a bean whose configuration received the environment, as {@link KafkaDefaultConfiguration} does. That
+     * configuration holds the values under {@code kafka} as they are configured, so it is used only while nothing may
+     * change the {@link KafkaDefaultConfiguration} bean, as {@link RetainedAdminClientCondition} tells.
      *
      * @param configuration The values under {@code kafka}, which the admin client copies
      * @return The admin client
@@ -71,6 +73,7 @@ public class AdminClientFactory {
     @Singleton
     @DevelopmentActive
     @Requires(beans = RetainedKafkaConfiguration.class)
+    @Requires(condition = RetainedAdminClientCondition.class)
     @Retain(invalidatedBy = AbstractKafkaConfiguration.PREFIX)
     AdminClient retainedAdminClient(RetainedKafkaConfiguration configuration) {
         return AdminClient.create(configuration.getConfig());

@@ -35,7 +35,9 @@ import java.util.Properties;
  * environment: development mode refuses to retain a bean whose configuration holds what is bound to the context. This
  * configuration receives the values as a property, which resolves the keys {@code Environment.getProperties} does, and
  * converts them with the {@link ConversionService#SHARED shared conversion service}, without the converters of the
- * application. A replacement of {@link KafkaDefaultConfiguration}, or a listener that changes it, does not reach it. It
+ * application. A replacement of {@link KafkaDefaultConfiguration}, or a listener that changes it, does not reach it, so
+ * development mode then builds the admin client from that bean instead and does not retain it, as
+ * {@link io.micronaut.configuration.kafka.admin.RetainedAdminClientCondition} tells. It
  * is only exposed under its own type, so that nothing that asks for a Kafka configuration sees it.</p>
  *
  * @author graemerocher
