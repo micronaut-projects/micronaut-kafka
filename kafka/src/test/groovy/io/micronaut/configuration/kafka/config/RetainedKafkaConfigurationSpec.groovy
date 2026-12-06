@@ -94,10 +94,10 @@ class RetainedKafkaConfigurationSpec extends Specification {
         context.getBeanDefinition(AdminClient).requiredComponents.contains(KafkaDefaultConfiguration)
     }
 
-    void "in development mode, when a listener changes the Kafka configuration, the admin client is built from it and not retained"() {
+    void "in development mode, when a listener of #target changes the Kafka configuration, the admin client is built from it and not retained"() {
         given:
         context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092',
-                                          'spec.name': 'RetainedKafkaConfigurationSpec.listener', 'micronaut.dev.enabled': true])
+                                          'spec.name': specName, 'micronaut.dev.enabled': true])
         BeanDefinition<AdminClient> definition = context.getBeanDefinition(AdminClient)
 
         expect: 'the configuration the consumers and producers use has the bootstrap servers the listener set'
@@ -109,6 +109,11 @@ class RetainedKafkaConfigurationSpec extends Specification {
         !definition.requiredComponents.contains(RetainedKafkaConfiguration)
         !definition.hasAnnotation(Retain)
         context.getBean(AdminClient) != null
+
+        where:
+        target                       | specName
+        'the Kafka configuration'    | 'RetainedKafkaConfigurationSpec.listener'
+        'Object, checking the type'  | 'RetainedKafkaConfigurationSpec.objectListener'
     }
 
     void "in development mode, when a bean replaces the Kafka configuration, the admin client is built from it and not retained"() {
@@ -174,6 +179,18 @@ class RetainedKafkaConfigurationSpec extends Specification {
         @Override
         KafkaDefaultConfiguration onCreated(BeanCreatedEvent<KafkaDefaultConfiguration> event) {
             event.bean.config['bootstrap.servers'] = 'localhost:19092'
+            return event.bean
+        }
+    }
+
+    @Singleton
+    @Requires(property = 'spec.name', value = 'RetainedKafkaConfigurationSpec.objectListener')
+    static class ObjectBootstrapServersListener implements BeanCreatedEventListener<Object> {
+        @Override
+        Object onCreated(BeanCreatedEvent<Object> event) {
+            if (event.bean instanceof KafkaDefaultConfiguration) {
+                ((KafkaDefaultConfiguration) event.bean).config['bootstrap.servers'] = 'localhost:19092'
+            }
             return event.bean
         }
     }

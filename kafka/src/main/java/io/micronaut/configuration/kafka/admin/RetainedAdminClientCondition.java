@@ -28,13 +28,15 @@ import io.micronaut.core.type.Argument;
 import io.micronaut.inject.BeanDefinition;
 import org.jspecify.annotations.Nullable;
 
+import java.util.List;
+
 /**
  * Whether development mode builds the admin client from the {@link RetainedKafkaConfiguration} and retains it across a
  * restart. That configuration holds the values under {@code kafka} as they are configured: it is the configuration the
  * consumers and producers use only while nothing changes the {@link KafkaDefaultConfiguration} bean. A
- * {@link BeanCreatedEventListener} of that bean, or of a superclass of it, or a bean or factory method that replaces it,
- * may give it other values, such as other bootstrap servers; the admin client is then built from that bean, as outside
- * development mode, and not retained. No {@code BeanInitializedEventListener} receives that bean, as it has no
+ * {@link BeanCreatedEventListener} of that bean, or of any type it is assignable to, {@code Object} and interfaces
+ * included, or a bean or factory method that replaces it, may give it other values, such as other bootstrap servers; the
+ * admin client is then built from that bean, as outside development mode, and not retained. No {@code BeanInitializedEventListener} receives that bean, as it has no
  * initialization step.
  *
  * @author graemerocher
@@ -77,10 +79,11 @@ public final class RetainedAdminClientCondition implements Condition {
             }
         }
         for (BeanDefinition<BeanCreatedEventListener> listener : beanContext.getBeanDefinitions(BeanCreatedEventListener.class)) {
-            // a listener of every bean is infrastructure, not a change of the configuration
-            Class<?> target = listener.getTypeArguments(BeanCreatedEventListener.class).stream().findFirst()
-                .<Class<?>>map(Argument::getType).orElse(Object.class);
-            if (target != Object.class && target.isAssignableFrom(KafkaDefaultConfiguration.class)) {
+            // the context delivers a bean to the listeners of every type it is assignable to, Object and interfaces
+            // included, and takes a listener without a type argument as a listener of Object
+            List<Argument<?>> typeArguments = listener.getTypeArguments(BeanCreatedEventListener.class);
+            Class<?> target = typeArguments.isEmpty() ? Object.class : typeArguments.get(typeArguments.size() - 1).getType();
+            if (target.isAssignableFrom(KafkaDefaultConfiguration.class)) {
                 return listener.getBeanType().getName() + " may change the Kafka configuration";
             }
         }
