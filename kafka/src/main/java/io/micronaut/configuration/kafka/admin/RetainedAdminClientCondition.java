@@ -78,9 +78,14 @@ public final class RetainedAdminClientCondition implements Condition {
                 return declaringType.getName() + " replaces the Kafka configuration";
             }
         }
-        for (BeanDefinition<BeanCreatedEventListener> listener : beanContext.getBeanDefinitions(BeanCreatedEventListener.class)) {
+        Argument<BeanCreatedEventListener> listenerType = Argument.of(BeanCreatedEventListener.class);
+        for (BeanDefinition<BeanCreatedEventListener> listener : beanContext.getBeanDefinitions(listenerType)) {
             // the context delivers a bean to the listeners of every type it is assignable to, Object and interfaces
-            // included, and takes a listener without a type argument as a listener of Object
+            // included, and takes a listener without a type argument as a listener of Object; a bean only indexed
+            // as a listener, without implementing it, receives nothing
+            if (!listener.isCandidateBean(listenerType)) {
+                continue;
+            }
             List<Argument<?>> typeArguments = listener.getTypeArguments(BeanCreatedEventListener.class);
             Class<?> target = typeArguments.isEmpty() ? Object.class : typeArguments.get(typeArguments.size() - 1).getType();
             if (target.isAssignableFrom(KafkaDefaultConfiguration.class)) {
