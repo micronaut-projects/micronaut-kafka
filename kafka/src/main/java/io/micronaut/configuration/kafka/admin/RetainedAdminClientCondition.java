@@ -28,15 +28,14 @@ import io.micronaut.core.type.Argument;
 import io.micronaut.inject.BeanDefinition;
 import org.jspecify.annotations.Nullable;
 
-import java.util.List;
-
 /**
  * Whether development mode builds the admin client from the {@link RetainedKafkaConfiguration} and retains it across a
  * restart. That configuration holds the values under {@code kafka} as they are configured: it is the configuration the
  * consumers and producers use only while nothing changes the {@link KafkaDefaultConfiguration} bean. A
- * {@link BeanCreatedEventListener} of that bean, or of a superclass of it, or a bean that replaces it, may give it other
- * values, such as other bootstrap servers; the admin client is then built from that bean, as outside development
- * mode, and not retained.
+ * {@link BeanCreatedEventListener} of that bean, or of a superclass of it, or a bean or factory method that replaces it,
+ * may give it other values, such as other bootstrap servers; the admin client is then built from that bean, as outside
+ * development mode, and not retained. No {@code BeanInitializedEventListener} receives that bean, as it has no
+ * initialization step.
  *
  * @author graemerocher
  * @since 6.4.0
@@ -70,14 +69,17 @@ public final class RetainedAdminClientCondition implements Condition {
             return "There is no retained Kafka configuration";
         }
         for (BeanDefinition<KafkaDefaultConfiguration> definition : beanContext.getBeanDefinitions(KafkaDefaultConfiguration.class)) {
-            if (definition.getBeanType() != KafkaDefaultConfiguration.class) {
-                return definition.getBeanType().getName() + " replaces the Kafka configuration";
+            // a subclass, or the product of a factory method, whatever type the method declares: the declaring type of the
+            // class itself is the class
+            Class<?> declaringType = definition.getDeclaringType().orElse(definition.getBeanType());
+            if (definition.getBeanType() != KafkaDefaultConfiguration.class || declaringType != KafkaDefaultConfiguration.class) {
+                return declaringType.getName() + " replaces the Kafka configuration";
             }
         }
         for (BeanDefinition<BeanCreatedEventListener> listener : beanContext.getBeanDefinitions(BeanCreatedEventListener.class)) {
-            List<Argument<?>> typeArguments = listener.getTypeArguments(BeanCreatedEventListener.class);
-            // a listener of every bean is left out: such a listener is infrastructure, not a change of the configuration
-            Class<?> target = typeArguments.isEmpty() ? Object.class : typeArguments.get(0).getType();
+            // a listener of every bean is infrastructure, not a change of the configuration
+            Class<?> target = listener.getTypeArguments(BeanCreatedEventListener.class).stream().findFirst()
+                .<Class<?>>map(Argument::getType).orElse(Object.class);
             if (target != Object.class && target.isAssignableFrom(KafkaDefaultConfiguration.class)) {
                 return listener.getBeanType().getName() + " may change the Kafka configuration";
             }

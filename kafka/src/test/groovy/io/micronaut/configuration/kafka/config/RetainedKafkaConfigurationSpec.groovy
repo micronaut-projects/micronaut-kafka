@@ -123,6 +123,18 @@ class RetainedKafkaConfigurationSpec extends Specification {
         !definition.hasAnnotation(Retain)
     }
 
+    void "in development mode, when a factory method replaces the Kafka configuration, the admin client is built from the Kafka configuration bean and not retained"() {
+        given:
+        context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092',
+                                          'spec.name': 'RetainedKafkaConfigurationSpec.factory', 'micronaut.dev.enabled': true])
+        BeanDefinition<AdminClient> definition = context.getBeanDefinition(AdminClient)
+
+        expect:
+        context.getBean(KafkaDefaultConfiguration).config['bootstrap.servers'] == 'localhost:19092'
+        definition.requiredComponents.contains(KafkaDefaultConfiguration)
+        !definition.hasAnnotation(Retain)
+    }
+
     void "in development mode, with nothing that changes the Kafka configuration, the admin client is built from the retained one and retained"() {
         given:
         context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092', 'micronaut.dev.enabled': true])
@@ -172,6 +184,18 @@ class RetainedKafkaConfigurationSpec extends Specification {
     static class ReplacingKafkaConfiguration extends KafkaDefaultConfiguration {
         ReplacingKafkaConfiguration(Environment environment) {
             super(environment)
+        }
+    }
+
+    @Factory
+    @Requires(property = 'spec.name', value = 'RetainedKafkaConfigurationSpec.factory')
+    static class ReplacingConfigurationFactory {
+        @Singleton
+        @Replaces(KafkaDefaultConfiguration)
+        KafkaDefaultConfiguration configuration(Environment environment) {
+            KafkaDefaultConfiguration configuration = new KafkaDefaultConfiguration(environment)
+            configuration.config['bootstrap.servers'] = 'localhost:19092'
+            return configuration
         }
     }
 }
