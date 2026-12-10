@@ -9,6 +9,8 @@ import io.micronaut.context.annotation.Retain
 import io.micronaut.context.env.Environment
 import io.micronaut.context.event.BeanCreatedEvent
 import io.micronaut.context.event.BeanCreatedEventListener
+import io.micronaut.core.convert.ConversionContext
+import io.micronaut.core.convert.TypeConverter
 import io.micronaut.context.env.MapPropertySource
 import io.micronaut.context.env.PropertySource
 import io.micronaut.inject.BeanDefinition
@@ -140,6 +142,22 @@ class RetainedKafkaConfigurationSpec extends Specification {
         !definition.hasAnnotation(Retain)
     }
 
+    void "in development mode, when a converter of the application changes a value under kafka, the admin client is built from the Kafka configuration bean and not retained"() {
+        given: 'a typed bootstrap servers value whose toString() is not what the converter of the application gives'
+        context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': new Servers('localhost:19092'),
+                                          'spec.name': 'RetainedKafkaConfigurationSpec.converter', 'micronaut.dev.enabled': true])
+        BeanDefinition<AdminClient> definition = context.getBeanDefinition(AdminClient)
+
+        expect: 'the consumers and producers use the converted value'
+        context.getBean(KafkaDefaultConfiguration).config['bootstrap.servers'] == 'localhost:19092'
+        context.getBean(RetainedKafkaConfiguration).config['bootstrap.servers'] == 'Servers(localhost:19092)'
+
+        and: 'the admin client is built from that configuration and is not retained'
+        definition.requiredComponents.contains(KafkaDefaultConfiguration)
+        !definition.requiredComponents.contains(RetainedKafkaConfiguration)
+        !definition.hasAnnotation(Retain)
+    }
+
     void "in development mode, with nothing that changes the Kafka configuration, the admin client is built from the retained one and retained"() {
         given:
         context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092', 'micronaut.dev.enabled': true])
@@ -192,6 +210,28 @@ class RetainedKafkaConfigurationSpec extends Specification {
                 ((KafkaDefaultConfiguration) event.bean).config['bootstrap.servers'] = 'localhost:19092'
             }
             return event.bean
+        }
+    }
+
+    static class Servers {
+        final String address
+
+        Servers(String address) {
+            this.address = address
+        }
+
+        @Override
+        String toString() {
+            "Servers($address)"
+        }
+    }
+
+    @Singleton
+    @Requires(property = 'spec.name', value = 'RetainedKafkaConfigurationSpec.converter')
+    static class ServersConverter implements TypeConverter<Servers, String> {
+        @Override
+        Optional<String> convert(Servers object, Class<String> targetType, ConversionContext context) {
+            Optional.of(object.address)
         }
     }
 

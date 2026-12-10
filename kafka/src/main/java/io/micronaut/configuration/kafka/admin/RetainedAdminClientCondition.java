@@ -15,8 +15,10 @@
  */
 package io.micronaut.configuration.kafka.admin;
 
+import io.micronaut.configuration.kafka.config.AbstractKafkaConfiguration;
 import io.micronaut.configuration.kafka.config.KafkaDefaultConfiguration;
 import io.micronaut.configuration.kafka.config.RetainedKafkaConfiguration;
+import io.micronaut.context.ApplicationContext;
 import io.micronaut.context.BeanContext;
 import io.micronaut.context.condition.Condition;
 import io.micronaut.context.condition.ConditionContext;
@@ -36,8 +38,9 @@ import java.util.List;
  * consumers and producers use only while nothing changes the {@link KafkaDefaultConfiguration} bean. A
  * {@link BeanCreatedEventListener} of that bean, or of any type it is assignable to, {@code Object} and interfaces
  * included, or a bean or factory method that replaces it, may give it other values, such as other bootstrap servers; the
- * admin client is then built from that bean, as outside development mode, and not retained. No {@code BeanInitializedEventListener} receives that bean, as it has no
- * initialization step.
+ * admin client is then built from that bean, as outside development mode, and not retained, as it is when a converter
+ * of the application gives a value under {@code kafka} another string than the shared conversion service does. No
+ * {@code BeanInitializedEventListener} receives that bean, as it has no initialization step.
  *
  * @author graemerocher
  * @since 6.4.0
@@ -69,6 +72,10 @@ public final class RetainedAdminClientCondition implements Condition {
     static @Nullable String notRetainable(BeanContext beanContext) {
         if (beanContext.getBeanDefinitions(RetainedKafkaConfiguration.class).isEmpty()) {
             return "There is no retained Kafka configuration";
+        }
+        if (beanContext instanceof ApplicationContext applicationContext
+                && !RetainedKafkaConfiguration.convertsAsConfigured(applicationContext.getEnvironment())) {
+            return "A converter of the application changes a value under " + AbstractKafkaConfiguration.PREFIX;
         }
         for (BeanDefinition<KafkaDefaultConfiguration> definition : beanContext.getBeanDefinitions(KafkaDefaultConfiguration.class)) {
             // a subclass, or the product of a factory method, whatever type the method declares: the declaring type of the
