@@ -27,6 +27,8 @@ You can choose one of the error strategies:
 
 NOTE: For batch listeners, `LOG_AND_RESUME_AT_NEXT_RECORD` is supported. The other error strategies apply only to non-batch message processing.
 
+For single-record listeners, if publishing to the dead letter topic fails, Micronaut pauses the partition briefly and retries the record instead of skipping it.
+
 NOTE: `RETRY_TOPIC_ON_ERROR` requires direct topic names, not `@Topic` patterns. Retry topics must already exist in Kafka.
 
 NOTE: When using retry error strategies in combination with reactive consumer methods, it is necessary to add the `@Blocking` annotation to the reactive consumer method.

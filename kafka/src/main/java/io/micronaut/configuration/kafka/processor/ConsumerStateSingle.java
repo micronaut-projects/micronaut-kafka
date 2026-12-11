@@ -285,9 +285,7 @@ final class ConsumerStateSingle extends ConsumerState {
                     failProcessingObservation(consumerRecord, e);
                     return false;
                 }
-                final TopicPartition topicPartition = getTopicPartition(consumerRecord);
-                kafkaConsumer.seek(topicPartition, consumerRecord.offset());
-                delayRetry(retryTopicPublishRetryDelay(), Collections.singleton(topicPartition));
+                retryAfterPublishFailure(consumerRecord);
                 return true;
             }
         }
@@ -305,11 +303,20 @@ final class ConsumerStateSingle extends ConsumerState {
                 return true;
             }
         }
-        // Skip the failing record
+        if (!publishToDlq(e, consumerRecords, consumerRecord)) {
+            retryAfterPublishFailure(consumerRecord);
+            return true;
+        }
+        // Skip the failing record after the DLQ publish succeeds or is not needed
         failProcessingObservation(consumerRecord, e);
-        publishToDlq(e, consumerRecords, consumerRecord);
         handleException(e, consumerRecords, consumerRecord);
         return info.errorStrategy == ErrorStrategyValue.NONE;
+    }
+
+    private void retryAfterPublishFailure(ConsumerRecord<?, ?> consumerRecord) {
+        final TopicPartition topicPartition = getTopicPartition(consumerRecord);
+        kafkaConsumer.seek(topicPartition, consumerRecord.offset());
+        delayRetry(retryTopicPublishRetryDelay(), Collections.singleton(topicPartition));
     }
 
     private boolean scheduleRetry(

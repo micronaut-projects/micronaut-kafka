@@ -721,22 +721,27 @@ abstract class ConsumerState {
         handleException(String.valueOf(e.getMessage()), e, consumerRecords, consumerRecord);
     }
 
-    protected void publishToDlq(Throwable e, @Nullable ConsumerRecords<?, ?> consumerRecords,
+    protected boolean publishToDlq(Throwable e, @Nullable ConsumerRecords<?, ?> consumerRecords,
         @Nullable ConsumerRecord<?, ?> consumerRecord) {
         if (info.dlq == null) {
-            return;
+            return true;
         }
         if (info.errorStrategy != io.micronaut.configuration.kafka.annotation.ErrorStrategyValue.LOG_AND_RESUME_AT_NEXT_RECORD &&
             !info.errorStrategy.isRetryTopic()) {
-            return;
+            return true;
         }
         if (consumerRecord != null) {
-            publishConsumerRecordToDlq(consumerRecord, e);
-        } else if (consumerRecords != null) {
+            return publishConsumerRecordToDlq(consumerRecord, e);
+        }
+        boolean published = true;
+        if (consumerRecords != null) {
             for (ConsumerRecord<?, ?> failedRecord : consumerRecords) {
-                publishConsumerRecordToDlq(failedRecord, e);
+                if (!publishConsumerRecordToDlq(failedRecord, e)) {
+                    published = false;
+                }
             }
         }
+        return published;
     }
 
     private void handleException(String message, Throwable e, @Nullable ConsumerRecords<?, ?> consumerRecords, @Nullable ConsumerRecord<?, ?> consumerRecord) {
@@ -745,21 +750,22 @@ abstract class ConsumerState {
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private void publishConsumerRecordToDlq(ConsumerRecord<?, ?> consumerRecord, Throwable error) {
+    private boolean publishConsumerRecordToDlq(ConsumerRecord<?, ?> consumerRecord, Throwable error) {
         final Object key = consumerRecord.key();
         final Object value = consumerRecord.value();
-        final Producer<?, ?> kafkaProducer = kafkaConsumerProcessor.getProducer(
-            producerClientId(),
-            (Class<?>) (key != null ? key.getClass() : byte[].class),
-            (Class<?>) (value != null ? value.getClass() : byte[].class)
-        );
-        final Headers headers = new RecordHeaders(consumerRecord.headers());
-        populateFailureHeaders(headers, consumerRecord, error, shouldPreserveOriginalHeaders(consumerRecord));
-        final Long timestamp = consumerRecord.timestamp() >= 0 ? consumerRecord.timestamp() : null;
-        final ProducerRecord producerRecord = new ProducerRecord(info.dlq, null, timestamp, key, value, headers);
         final long dlqPublishTimeoutSeconds = DLQ_PUBLISH_TIMEOUT.toSeconds();
         try {
+            final Producer<?, ?> kafkaProducer = kafkaConsumerProcessor.getProducer(
+                producerClientId(),
+                (Class<?>) (key != null ? key.getClass() : byte[].class),
+                (Class<?>) (value != null ? value.getClass() : byte[].class)
+            );
+            final Headers headers = new RecordHeaders(consumerRecord.headers());
+            populateFailureHeaders(headers, consumerRecord, error, shouldPreserveOriginalHeaders(consumerRecord));
+            final Long timestamp = consumerRecord.timestamp() >= 0 ? consumerRecord.timestamp() : null;
+            final ProducerRecord producerRecord = new ProducerRecord(info.dlq, null, timestamp, key, value, headers);
             kafkaProducer.send(producerRecord).get(dlqPublishTimeoutSeconds, TimeUnit.SECONDS);
+            return true;
         } catch (TimeoutException dlqError) {
             LOG.error(
                 "Timed out publishing record [topic={}, partition={}, offset={}, headers={}] to DLQ [{}] after {} s",
@@ -795,6 +801,7 @@ abstract class ConsumerState {
                 dlqError
             );
         }
+        return false;
     }
 
     protected boolean publishToRetryTopic(ConsumerRecord<?, ?> consumerRecord, Throwable error, NonBlockingRetryTopics.RetryDispatch retryDispatch) {
