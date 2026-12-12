@@ -68,8 +68,9 @@ import java.util.stream.Stream;
  *
  * <ul>
  *     <li>A {@link KafkaListener} bean definition registered or removed, the listener on the class or on a method, or a listener class changed in place,
- *     restarts the consumers: the changed listener beans are recreated, then the {@link KafkaConsumerProcessor},
- *     which stops and closes every consumer it started.</li>
+ *     restarts the consumers: the {@link KafkaConsumerProcessor} stops every consumer it started, waiting for the
+ *     records they are handling, then the changed listener beans are recreated, then the processor, which starts the
+ *     consumers again on the new listener beans.</li>
  *     <li>A serializer, deserializer, serde or serde registry bean definition registered or removed recreates the
  *     serde registries and the producer registries, as a class change of one does.</li>
  *     <li>A class change applied in place that retires a classloader, or that changes a serializer, a deserializer,
@@ -438,10 +439,10 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
     }
 
     /**
-     * Recreates what changed and the consumer processor, which stops every consumer. The context creates the
-     * processor again at once and gives it the listener methods, as at startup, so that it starts the consumers again
-     * on top of the new beans. Nothing is created that was not created already, but for the listener beans the
-     * processor starts.
+     * Stops the consumers, then recreates what changed and the consumer processor. The context creates the processor
+     * again at once and gives it the listener methods, as at startup, so that it starts the consumers again on top of
+     * the new beans. Nothing is created that was not created already, but for the listener beans the processor
+     * starts.
      *
      * @param typeCaches Whether to recreate the serde and producer registries, and the beans that received them
      * @param listeners The listener classes that changed, whose beans are recreated
@@ -491,6 +492,14 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(beanContext.getClassLoader());
         try {
+            if (context.isRecreateSupported()) {
+                // the consumers stop first, waiting for the records they are handling, so that no listener bean is
+                // destroyed, and its pre-destroy methods run, while a consumer still delivers records to it: the
+                // processor, recreated after the listener beans, starts the new consumers on the new listener beans
+                for (BeanRegistration<KafkaConsumerProcessor> registration : beanContext.getActiveBeanRegistrations(KafkaConsumerProcessor.class)) {
+                    registration.bean().stopConsumers();
+                }
+            }
             for (Object bean : beans) {
                 // false for a bean destroyed with one recreated before it, and for all of them in a context that does
                 // not track bean dependencies: they are kept, and the consumers keep running until a restart

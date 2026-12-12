@@ -21,6 +21,7 @@ import io.micronaut.context.reload.ClassChangeEvent
 import io.micronaut.context.reload.ReloadStrategy
 import io.micronaut.inject.BeanDefinition
 import io.micronaut.inject.qualifiers.Qualifiers
+import jakarta.annotation.PreDestroy
 import jakarta.inject.Named
 import jakarta.inject.Singleton
 import org.apache.kafka.clients.consumer.Consumer
@@ -51,6 +52,7 @@ class KafkaReloadSpec extends Specification {
         MockConsumers.created.clear()
         MockConsumerFactory.contextLoaders.clear()
         MockConsumerFactory.failing = false
+        ReloadListener.consumersOpenOnDestroy.clear()
     }
 
     void "in development mode an in-place change of a listener class restarts the consumers on a new processor and a new listener, and a restart or an unrelated change does not"() {
@@ -89,6 +91,9 @@ class KafkaReloadSpec extends Specification {
 
         then: 'the consumer of the replaced code is closed, and it left the group as it closed'
         closed(first)
+
+        and: 'it was closed before the listener it delivered records to was destroyed'
+        ReloadListener.consumersOpenOnDestroy == [false]
 
         and: 'the processor and the listener are new, and a new consumer subscribes for the new listener'
         !context.getBean(ConsumerRegistry).is(registry)
@@ -658,11 +663,19 @@ class MockConsumerFactory {
 @KafkaListener(offsetReset = OffsetReset.EARLIEST, groupId = 'reload-spec')
 @Requires(property = 'spec.name', value = 'KafkaReloadSpec')
 class ReloadListener {
+    // for each destroyed listener, whether a consumer of its topic was still open as it was destroyed
+    static final List<Boolean> consumersOpenOnDestroy = new CopyOnWriteArrayList<>()
+
     final List<String> received = new CopyOnWriteArrayList<>()
 
     @Topic('reload-spec-topic')
     void receive(String value) {
         received.add(value)
+    }
+
+    @PreDestroy
+    void destroy() {
+        consumersOpenOnDestroy.add(MockConsumers.mine().any { !it.closed() })
     }
 }
 
