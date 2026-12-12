@@ -34,6 +34,8 @@ class KafkaStreamsReloaderSpec extends Specification {
 
     void setup() {
         ReloadRebuiltTopology.contextLoaders.clear()
+        ReloadRebuiltTopology.sources.clear()
+        ReloadTopics.next = 'reload-rebuild-first'
     }
 
     void "in development mode the reloader exists, and a class change with no streams running builds nothing"() {
@@ -96,6 +98,29 @@ class KafkaStreamsReloaderSpec extends Specification {
 
         cleanup:
         thread.contextClassLoader = previous
+        context.close()
+    }
+
+    void "in development mode an in-place change of a bean a topology received creates it again before the topology is built again"() {
+        given:
+        ApplicationContext context = rebuildContext()
+        ReloadTopics topics = context.getBean(ReloadTopics)
+        KafkaStreams first = streams(context)
+
+        expect:
+        ReloadRebuiltTopology.sources == ['reload-rebuild-first']
+
+        when: 'the bean that names the source topic is redefined in place, its constructor naming another topic'
+        ReloadTopics.next = 'reload-rebuild-second'
+        context.publishEvent(inPlace(ReloadTopics))
+
+        then: 'it was created again, and the topology built again reads the topic it names now'
+        !context.getBean(ReloadTopics).is(topics)
+        !streams(context).is(first)
+        first.state() == KafkaStreams.State.NOT_RUNNING
+        ReloadRebuiltTopology.sources == ['reload-rebuild-first', 'reload-rebuild-second']
+
+        cleanup:
         context.close()
     }
 
@@ -163,13 +188,28 @@ class ReloadUnrelated {
 class ReloadRebuiltTopology {
     // the context classloader of the thread each topology was built on, through which Kafka loads the classes its configuration names
     static final List<ClassLoader> contextLoaders = new CopyOnWriteArrayList<>()
+    // the source topic of each topology built
+    static final List<String> sources = new CopyOnWriteArrayList<>()
 
     @Singleton
     @Named('reload-rebuild')
-    KStream<String, String> stream(@Named('reload-rebuild') ConfiguredStreamBuilder builder) {
+    KStream<String, String> stream(@Named('reload-rebuild') ConfiguredStreamBuilder builder, ReloadTopics topics) {
         contextLoaders.add(Thread.currentThread().contextClassLoader)
+        sources.add(topics.source)
         builder.configuration.put(StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG, Serdes.String().class.name)
         builder.configuration.put(StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG, Serdes.String().class.name)
-        return builder.stream('reload-rebuild-in')
+        return builder.stream(topics.source)
     }
+}
+
+/**
+ * Stores the topic it names as it is created, as a bean whose constructor computes a topic name does: a change of the
+ * constructor reaches the topology only through a new instance.
+ */
+@Singleton
+@Requires(property = 'spec.name', value = 'KafkaStreamsReloaderSpec.rebuild')
+class ReloadTopics {
+    static volatile String next = 'reload-rebuild-first'
+
+    final String source = next
 }
