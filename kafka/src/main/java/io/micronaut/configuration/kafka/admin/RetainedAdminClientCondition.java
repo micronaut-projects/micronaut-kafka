@@ -76,16 +76,9 @@ public final class RetainedAdminClientCondition implements Condition {
             return "There is no retained Kafka configuration";
         }
         if (beanContext instanceof ApplicationContext applicationContext) {
-            // the values the configuration received as they were bound, which a map supplied for kafka as a whole
-            // gives as it is, not flattened, and the shared conversion service converts without the application's
-            RetainedKafkaConfiguration retained = applicationContext.findBean(RetainedKafkaConfiguration.class).orElse(null);
-            if (retained == null) {
-                return "There is no retained Kafka configuration";
-            }
-            if (!retained.holdsWhatIsConfigured(applicationContext.getEnvironment())) {
-                return "The values bound under " + AbstractKafkaConfiguration.PREFIX
-                    + " are not those the Kafka configuration bean is built from, as when a converter of the application changes one or a map is supplied for "
-                    + AbstractKafkaConfiguration.PREFIX + " as a whole";
+            String reason = notBoundAsConfigured(applicationContext);
+            if (reason != null) {
+                return reason;
             }
         }
         for (BeanDefinition<KafkaDefaultConfiguration> definition : beanContext.getBeanDefinitions(KafkaDefaultConfiguration.class)) {
@@ -109,6 +102,28 @@ public final class RetainedAdminClientCondition implements Condition {
             if (target.isAssignableFrom(KafkaDefaultConfiguration.class)) {
                 return listener.getBeanType().getName() + " may change the Kafka configuration";
             }
+        }
+        return null;
+    }
+
+    /**
+     * Why the values the retained configuration received are not those the Kafka configuration bean is built from, if
+     * they are not: it receives them as they were bound, which a map supplied for {@code kafka} as a whole gives as it
+     * is, not flattened, and converts them with the shared conversion service, without the converters of the
+     * application.
+     *
+     * @param applicationContext The context
+     * @return The reason, or {@code null} when they are the same
+     */
+    private static @Nullable String notBoundAsConfigured(ApplicationContext applicationContext) {
+        RetainedKafkaConfiguration retained = applicationContext.findBean(RetainedKafkaConfiguration.class).orElse(null);
+        if (retained == null) {
+            return "There is no retained Kafka configuration";
+        }
+        if (!retained.holdsWhatIsConfigured(applicationContext.getEnvironment())) {
+            return "The values bound under " + AbstractKafkaConfiguration.PREFIX
+                + " are not those the Kafka configuration bean is built from, as when a converter of the application changes one or a map is supplied for "
+                + AbstractKafkaConfiguration.PREFIX + " as a whole";
         }
         return null;
     }
