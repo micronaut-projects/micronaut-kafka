@@ -63,6 +63,10 @@ import java.util.Map;
  * leaving their groups: the streams built again with the same application id would otherwise wait for the group to
  * time the old members out, 45 seconds by default, before they get any partition.</p>
  *
+ * <p>The beans are recreated with the classloader of the context as the context classloader of the thread, through
+ * which the streams load the classes their configuration names. A rebuild that fails is logged as an error: the streams
+ * not built again stay closed until the application restarts.</p>
+ *
  * <p>A change that restarts the application rebuilds nothing, since the new context builds its own streams; the
  * streams are closed here, leaving their groups, before the context that stops closes them again. A context that
  * does not track bean dependencies recreates nothing, and the streams keep running as they are until a restart.</p>
@@ -195,20 +199,27 @@ final class DevelopmentKafkaStreamsReloader {
         if (beanContext instanceof ConfigurableBeanContext configurable && configurable.findDependencyGraph().isPresent()) {
             leaveGroups();
         }
-        boolean recreated = false;
-        for (Object bean : beans) {
-            // false for a bean destroyed with one recreated before it, and for all of them in a context that does
-            // not track bean dependencies: they are kept, and the streams keep running until a restart
-            recreated |= context.recreate(bean);
-        }
-        if (!recreated) {
-            return;
-        }
+        // the streams load the classes their configuration names, such as a default serde, through the context
+        // classloader: the thread that applies a reload has the runtime's, not the application's
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(beanContext.getClassLoader());
         try {
-            // the streams are context beans: nothing else asks for them again
-            beanContext.getBeansOfType(KafkaStreams.class);
-        } catch (RuntimeException e) {
-            LOG.warn("The Kafka Streams could not be built again: {}", e.getMessage(), e);
+            boolean recreated = false;
+            for (Object bean : beans) {
+                // false for a bean destroyed with one recreated before it, and for all of them in a context that does
+                // not track bean dependencies: they are kept, and the streams keep running until a restart
+                recreated |= context.recreate(bean);
+            }
+            if (recreated) {
+                // the streams are context beans: nothing else asks for them again
+                beanContext.getBeansOfType(KafkaStreams.class);
+            }
+        } catch (RuntimeException | LinkageError e) {
+            LOG.error("The Kafka Streams could not be built again after the change ({}): the streams not built again stay closed until the application restarts. {}",
+                reason, e.getMessage(), e);
+        } finally {
+            thread.setContextClassLoader(previous);
         }
     }
 

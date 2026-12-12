@@ -7,18 +7,34 @@ import io.micronaut.context.annotation.Requires
 import io.micronaut.context.reload.ClassChange
 import io.micronaut.context.reload.ClassChangeEvent
 import io.micronaut.context.reload.ReloadStrategy
+import io.micronaut.inject.qualifiers.Qualifiers
 import jakarta.inject.Named
 import jakarta.inject.Singleton
+import org.apache.kafka.common.serialization.Serdes
+import org.apache.kafka.streams.KafkaStreams
+import org.apache.kafka.streams.StreamsConfig
 import org.apache.kafka.streams.kstream.KStream
 import spock.lang.Specification
+import spock.lang.TempDir
+
+import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * The streams reloader exists in development mode only. The rebuild of running streams, which needs a broker, is
- * covered by the KafkaStreamsReloadTest of test-suite-dev-reload.
+ * The streams reloader exists in development mode only. The rebuild of streams that are built but not started needs
+ * no broker; the rebuild of running streams is covered by the KafkaStreamsReloadTest of test-suite-dev-reload.
  */
 class KafkaStreamsReloaderSpec extends Specification {
 
     private static final String RELOADER = 'io.micronaut.configuration.kafka.streams.DevelopmentKafkaStreamsReloader'
+    private static final String REBUILT = 'reload-rebuild'
+
+    @TempDir
+    Path stateDir
+
+    void setup() {
+        ReloadRebuiltTopology.contextLoaders.clear()
+    }
 
     void "in development mode the reloader exists, and a class change with no streams running builds nothing"() {
         given:
@@ -55,6 +71,34 @@ class KafkaStreamsReloaderSpec extends Specification {
         context.close()
     }
 
+    void "in development mode a rebuild builds the streams again with the classloader of the context as the context classloader"() {
+        given:
+        ApplicationContext context = rebuildContext()
+        KafkaStreams first = streams(context)
+        Thread thread = Thread.currentThread()
+        ClassLoader previous = thread.contextClassLoader
+        // the thread that applies a reload has the classloader of the runtime, not the application's
+        ClassLoader runtimeLoader = new URLClassLoader(new URL[0], (ClassLoader) null)
+
+        expect:
+        ReloadRebuiltTopology.contextLoaders.size() == 1
+
+        when: 'the factory of the topology is redefined in place'
+        thread.contextClassLoader = runtimeLoader
+        context.publishEvent(inPlace(ReloadRebuiltTopology))
+
+        then: 'the streams were built again with the classloader of the context, and the thread has its own back'
+        !streams(context).is(first)
+        first.state() == KafkaStreams.State.NOT_RUNNING
+        ReloadRebuiltTopology.contextLoaders.size() == 2
+        ReloadRebuiltTopology.contextLoaders.last().is(context.classLoader)
+        thread.contextClassLoader.is(runtimeLoader)
+
+        cleanup:
+        thread.contextClassLoader = previous
+        context.close()
+    }
+
     void "outside development mode there is no reloader"() {
         given:
         ApplicationContext context = ApplicationContext.run(properties())
@@ -68,6 +112,26 @@ class KafkaStreamsReloaderSpec extends Specification {
 
     private static ClassChangeEvent inPlace(Class<?> type) {
         return new ClassChangeEvent(KafkaStreamsReloaderSpec, [] as Set, KafkaStreamsReloaderSpec.classLoader, [new ClassChange(type.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD)
+    }
+
+    // streams built but not started, which need no broker: those of the other topologies of the test sources too,
+    // each in a state directory of its own
+    private ApplicationContext rebuildContext() {
+        Map<String, Object> streams = properties() + [
+            'micronaut.dev.enabled': true,
+            'spec.name'            : 'KafkaStreamsReloaderSpec.rebuild',
+            'kafka.streams.enabled': true,
+        ]
+        for (String name : [REBUILT, 'default', 'my-stream', 'optimization-on', 'optimization-off', 'start-kafka-streams-off']) {
+            streams.put('kafka.streams.' + name + '.application.id', name + '-' + UUID.randomUUID())
+            streams.put('kafka.streams.' + name + '.start-kafka-streams', false)
+            streams.put('kafka.streams.' + name + '.state.dir', stateDir.resolve(name).toString())
+        }
+        return ApplicationContext.builder().properties(streams).beanDependencyTrackingEnabled(true).start()
+    }
+
+    private static KafkaStreams streams(ApplicationContext context) {
+        return context.getBean(KafkaStreams, Qualifiers.byName(REBUILT))
     }
 
     private static Map<String, Object> properties() {
@@ -92,4 +156,20 @@ class ReloadInheritingTopology extends ReloadTopologyBase {
 }
 
 class ReloadUnrelated {
+}
+
+@Factory
+@Requires(property = 'spec.name', value = 'KafkaStreamsReloaderSpec.rebuild')
+class ReloadRebuiltTopology {
+    // the context classloader of the thread each topology was built on, through which Kafka loads the classes its configuration names
+    static final List<ClassLoader> contextLoaders = new CopyOnWriteArrayList<>()
+
+    @Singleton
+    @Named('reload-rebuild')
+    KStream<String, String> stream(@Named('reload-rebuild') ConfiguredStreamBuilder builder) {
+        contextLoaders.add(Thread.currentThread().contextClassLoader)
+        builder.configuration.put(StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG, Serdes.String().class.name)
+        builder.configuration.put(StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG, Serdes.String().class.name)
+        return builder.stream('reload-rebuild-in')
+    }
 }

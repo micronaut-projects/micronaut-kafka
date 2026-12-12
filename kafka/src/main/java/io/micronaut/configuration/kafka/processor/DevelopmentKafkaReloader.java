@@ -86,6 +86,11 @@ import java.util.stream.Stream;
  * and gives it the listener methods it gave it at startup, so that it starts the consumers again on top of the new
  * beans. That covers a bean the processor received that another module recreates, such as a JSON mapper.</p>
  *
+ * <p>The beans are recreated with the classloader of the context as the context classloader of the thread, through
+ * which the Kafka clients load the classes their configuration names. A recreation that fails, such as a consumer that
+ * cannot be built, is logged as an error: the consumers not started again stay stopped until the application
+ * restarts.</p>
+ *
  * <p>A change that restarts the application is ignored: the new context starts new consumers, and the one it
  * replaces closes its own as it stops. The processor has no way to stop the consumers of one bean, so a change of
  * one listener restarts all of them. Each bean is recreated through {@link WatchableBeanContext#recreate(Object)};
@@ -480,10 +485,22 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
             return;
         }
         LOG.debug("Restarting the Kafka consumers: {}", reason);
-        for (Object bean : beans) {
-            // false for a bean destroyed with one recreated before it, and for all of them in a context that does
-            // not track bean dependencies: they are kept, and the consumers keep running until a restart
-            context.recreate(bean);
+        // the Kafka clients load the classes their configuration names, such as a metric reporter, through the context
+        // classloader: the thread that applies a reload has the runtime's, not the application's
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(beanContext.getClassLoader());
+        try {
+            for (Object bean : beans) {
+                // false for a bean destroyed with one recreated before it, and for all of them in a context that does
+                // not track bean dependencies: they are kept, and the consumers keep running until a restart
+                context.recreate(bean);
+            }
+        } catch (RuntimeException | LinkageError e) {
+            LOG.error("The Kafka consumers could not be restarted after the change ({}): the consumers not started again stay stopped until the application restarts. {}",
+                reason, e.getMessage(), e);
+        } finally {
+            thread.setContextClassLoader(previous);
         }
     }
 

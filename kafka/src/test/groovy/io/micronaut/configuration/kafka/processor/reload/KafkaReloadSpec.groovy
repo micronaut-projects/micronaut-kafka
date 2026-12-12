@@ -49,6 +49,8 @@ class KafkaReloadSpec extends Specification {
 
     void setup() {
         MockConsumers.created.clear()
+        MockConsumerFactory.contextLoaders.clear()
+        MockConsumerFactory.failing = false
     }
 
     void "in development mode an in-place change of a listener class restarts the consumers on a new processor and a new listener, and a restart or an unrelated change does not"() {
@@ -103,6 +105,48 @@ class KafkaReloadSpec extends Specification {
         listener.received == ['one']
 
         cleanup:
+        context.close()
+    }
+
+    void "in development mode the consumers are restarted with the classloader of the context as the context classloader, and a restart that fails is logged as an error"() {
+        given:
+        ApplicationContext context = devContext(true)
+        MockConsumer<?, ?> first = polling()
+        Thread thread = Thread.currentThread()
+        ClassLoader previous = thread.contextClassLoader
+        // the thread that applies a reload has the classloader of the runtime, not the application's
+        ClassLoader runtimeLoader = new URLClassLoader(new URL[0], (ClassLoader) null)
+        def errors = Class.forName('ch.qos.logback.core.read.ListAppender').getDeclaredConstructor().newInstance()
+        errors.start()
+        def logger = org.slf4j.LoggerFactory.getLogger(RELOADER)
+        logger.addAppender(errors)
+
+        when: 'the listener class is redefined in place'
+        thread.contextClassLoader = runtimeLoader
+        MockConsumerFactory.contextLoaders.clear()
+        context.publishEvent(classChange([] as Set, [new ClassChange(ReloadListener.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD))
+
+        then: 'the new consumers were built with the classloader of the context, and the thread has its own back'
+        closed(first)
+        !MockConsumerFactory.contextLoaders.isEmpty()
+        MockConsumerFactory.contextLoaders.every { it.is(context.classLoader) }
+        thread.contextClassLoader.is(runtimeLoader)
+        MockConsumer<?, ?> second = polling()
+
+        when: 'a consumer cannot be built as the consumers restart'
+        MockConsumerFactory.failing = true
+        context.publishEvent(classChange([] as Set, [new ClassChange(ReloadListener.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD))
+
+        then: 'the failure is logged as an error, and the thread has its own classloader back'
+        noExceptionThrown()
+        closed(second)
+        errors.list.any { it.level.toString() == 'ERROR' && it.formattedMessage.startsWith('The Kafka consumers could not be restarted') }
+        thread.contextClassLoader.is(runtimeLoader)
+
+        cleanup:
+        logger.detachAppender(errors)
+        MockConsumerFactory.failing = false
+        thread.contextClassLoader = previous
         context.close()
     }
 
@@ -594,9 +638,17 @@ class PollingMockConsumer<K, V> extends MockConsumer<K, V> {
 @Factory
 @Requires(property = 'spec.name', value = 'KafkaReloadSpec')
 class MockConsumerFactory {
+    // the context classloader of the thread each consumer was built on, through which Kafka loads the classes its configuration names
+    static final List<ClassLoader> contextLoaders = new CopyOnWriteArrayList<>()
+    static volatile boolean failing
+
     @Prototype
     @Replaces(factory = KafkaConsumerFactory, value = Consumer)
     <K, V> Consumer<K, V> createConsumer(@Parameter AbstractKafkaConsumerConfiguration<K, V> configuration) {
+        contextLoaders.add(Thread.currentThread().contextClassLoader)
+        if (failing) {
+            throw new IllegalStateException('Cannot build the consumer')
+        }
         PollingMockConsumer<K, V> consumer = new PollingMockConsumer<>()
         MockConsumers.created.add(consumer)
         return consumer
