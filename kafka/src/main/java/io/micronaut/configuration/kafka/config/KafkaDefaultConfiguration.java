@@ -77,7 +77,13 @@ public class KafkaDefaultConfiguration extends AbstractKafkaConfiguration {
         }
     }
 
-    private static Properties resolveDefaultConfiguration(Environment environment) {
+    /**
+     * The properties of the default configuration, from the values the environment holds under {@code kafka}.
+     *
+     * @param environment The environment
+     * @return The Kafka properties
+     */
+    static Properties resolveDefaultConfiguration(Environment environment) {
         Map<String, Object> values = environment.containsProperties(PREFIX) ? environment.getProperties(PREFIX) : Collections.emptyMap();
         return defaultProperties(environment.getConversionService(), values);
     }

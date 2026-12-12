@@ -38,9 +38,11 @@ import java.util.List;
  * consumers and producers use only while nothing changes the {@link KafkaDefaultConfiguration} bean. A
  * {@link BeanCreatedEventListener} of that bean, or of any type it is assignable to, {@code Object} and interfaces
  * included, or a bean or factory method that replaces it, may give it other values, such as other bootstrap servers; the
- * admin client is then built from that bean, as outside development mode, and not retained, as it is when a converter
- * of the application gives a value under {@code kafka} another string than the shared conversion service does. No
- * {@code BeanInitializedEventListener} receives that bean, as it has no initialization step.
+ * admin client is then built from that bean, as outside development mode, and not retained, as it is when the values
+ * the retained configuration received differ from those that bean is built from, such as when a converter of the
+ * application gives a value under {@code kafka} another string than the shared conversion service does, or a property
+ * source supplies a map for {@code kafka} as a whole. No {@code BeanInitializedEventListener} receives that bean, as
+ * it has no initialization step.
  *
  * @author graemerocher
  * @since 6.4.0
@@ -73,9 +75,18 @@ public final class RetainedAdminClientCondition implements Condition {
         if (beanContext.getBeanDefinitions(RetainedKafkaConfiguration.class).isEmpty()) {
             return "There is no retained Kafka configuration";
         }
-        if (beanContext instanceof ApplicationContext applicationContext
-                && !RetainedKafkaConfiguration.convertsAsConfigured(applicationContext.getEnvironment())) {
-            return "A converter of the application changes a value under " + AbstractKafkaConfiguration.PREFIX;
+        if (beanContext instanceof ApplicationContext applicationContext) {
+            // the values the configuration received as they were bound, which a map supplied for kafka as a whole
+            // gives as it is, not flattened, and the shared conversion service converts without the application's
+            RetainedKafkaConfiguration retained = applicationContext.findBean(RetainedKafkaConfiguration.class).orElse(null);
+            if (retained == null) {
+                return "There is no retained Kafka configuration";
+            }
+            if (!retained.holdsWhatIsConfigured(applicationContext.getEnvironment())) {
+                return "The values bound under " + AbstractKafkaConfiguration.PREFIX
+                    + " are not those the Kafka configuration bean is built from, as when a converter of the application changes one or a map is supplied for "
+                    + AbstractKafkaConfiguration.PREFIX + " as a whole";
+            }
         }
         for (BeanDefinition<KafkaDefaultConfiguration> definition : beanContext.getBeanDefinitions(KafkaDefaultConfiguration.class)) {
             // a subclass, or the product of a factory method, whatever type the method declares: the declaring type of the

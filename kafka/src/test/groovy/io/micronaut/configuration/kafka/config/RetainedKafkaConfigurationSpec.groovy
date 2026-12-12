@@ -158,11 +158,33 @@ class RetainedKafkaConfigurationSpec extends Specification {
         !definition.hasAnnotation(Retain)
     }
 
+    void "in development mode, when a property source supplies a map for kafka as a whole, the admin client is built from the Kafka configuration bean the consumers and producers use, and not retained"() {
+        given: 'the bootstrap servers in a nested map, which the property the retained configuration receives resolves to as it is'
+        context = ApplicationContext.builder()
+            .properties(['kafka.health.enabled': false, 'micronaut.dev.enabled': true])
+            .propertySources(MapPropertySource.of('nested', [kafka: [bootstrap: [servers: 'localhost:9001']]]))
+            .start()
+        BeanDefinition<AdminClient> definition = context.getBeanDefinition(AdminClient)
+
+        expect: 'the consumers and producers use the bootstrap servers of the map'
+        context.getBean(KafkaDefaultConfiguration).config['bootstrap.servers'] == 'localhost:9001'
+        context.getBean(AbstractKafkaConsumerConfiguration).config['bootstrap.servers'] == 'localhost:9001'
+        context.getBean(AbstractKafkaProducerConfiguration).config['bootstrap.servers'] == 'localhost:9001'
+        !context.getBean(RetainedKafkaConfiguration).holdsWhatIsConfigured(context.environment)
+
+        and: 'the admin client is built from the same configuration, and is not retained'
+        definition.requiredComponents.contains(KafkaDefaultConfiguration)
+        !definition.requiredComponents.contains(RetainedKafkaConfiguration)
+        !definition.hasAnnotation(Retain)
+        context.getBean(AdminClient) != null
+    }
+
     void "in development mode, with nothing that changes the Kafka configuration, the admin client is built from the retained one and retained"() {
         given:
         context = ApplicationContext.run(['kafka.health.enabled': false, 'kafka.bootstrap.servers': 'localhost:9092', 'micronaut.dev.enabled': true])
 
         expect:
+        context.getBean(RetainedKafkaConfiguration).holdsWhatIsConfigured(context.environment)
         context.getBeanDefinition(AdminClient).hasAnnotation(Retain)
     }
 
