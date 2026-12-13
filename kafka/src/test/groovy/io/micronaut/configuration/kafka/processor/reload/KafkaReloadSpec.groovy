@@ -35,6 +35,7 @@ import spock.util.concurrent.PollingConditions
 
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 
 /**
  * The development reloader over consumers that are {@link MockConsumer}s: no broker is needed.
@@ -53,6 +54,49 @@ class KafkaReloadSpec extends Specification {
         MockConsumerFactory.contextLoaders.clear()
         MockConsumerFactory.failing = false
         ReloadListener.consumersOpenOnDestroy.clear()
+        ReloadListener.handlingOnDestroy.clear()
+        ReloadListener.hold = null
+        ReloadListener.handling = false
+    }
+
+    void "in development mode a listener still handling a record when the wait for the consumers ends is recreated only once it has handled it"() {
+        given:
+        ApplicationContext context = devContext(true)
+        // the wait for the consumers to stop, 30 seconds otherwise, ends while the listener handles the record
+        context.getBean(Class.forName(RELOADER)).consumersStopTimeout = Duration.ofMillis(200)
+        ReloadListener listener = context.getBean(ReloadListener)
+        ConsumerRegistry registry = context.getBean(ConsumerRegistry)
+        MockConsumer<?, ?> first = polling()
+        ReloadListener.hold = new CountDownLatch(1)
+        consume(first, 'slow')
+        conditions.eventually { assert ReloadListener.handling }
+
+        when: 'the listener class is redefined in place while it handles the record'
+        context.publishEvent(classChange([] as Set, [new ClassChange(ReloadListener.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD))
+
+        then: 'it is not destroyed under the record it handles'
+        context.getBean(ReloadListener).is(listener)
+        context.getBean(ConsumerRegistry).is(registry)
+        ReloadListener.handlingOnDestroy.isEmpty()
+
+        when: 'it has handled the record'
+        ReloadListener.hold.countDown()
+
+        then: 'the consumers are restarted on a new listener, which was destroyed after the record was handled and its consumer closed'
+        conditions.eventually {
+            assert !context.getBean(ReloadListener).is(listener)
+            assert !context.getBean(ConsumerRegistry).is(registry)
+        }
+        closed(first)
+        ReloadListener.handlingOnDestroy == [false]
+        ReloadListener.consumersOpenOnDestroy == [false]
+        listener.received == ['slow']
+        MockConsumer<?, ?> second = polling()
+        !second.is(first)
+
+        cleanup:
+        ReloadListener.hold?.countDown()
+        context.close()
     }
 
     void "in development mode an in-place change of a listener class restarts the consumers on a new processor and a new listener, and a restart or an unrelated change does not"() {
@@ -666,15 +710,30 @@ class ReloadListener {
     // for each destroyed listener, whether a consumer of its topic was still open as it was destroyed
     static final List<Boolean> consumersOpenOnDestroy = new CopyOnWriteArrayList<>()
 
+    // for each destroyed listener, whether a listener was handling a record as it was destroyed
+    static final List<Boolean> handlingOnDestroy = new CopyOnWriteArrayList<>()
+    // what a record named slow waits for before it is handled
+    static volatile CountDownLatch hold
+    static volatile boolean handling
+
     final List<String> received = new CopyOnWriteArrayList<>()
 
     @Topic('reload-spec-topic')
     void receive(String value) {
-        received.add(value)
+        handling = true
+        try {
+            if (value == 'slow' && hold != null) {
+                hold.await()
+            }
+            received.add(value)
+        } finally {
+            handling = false
+        }
     }
 
     @PreDestroy
     void destroy() {
+        handlingOnDestroy.add(handling)
         consumersOpenOnDestroy.add(MockConsumers.mine().any { !it.closed() })
     }
 }

@@ -53,12 +53,17 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Array;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -162,6 +167,12 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
      * long value does not overflow the stack.
      */
     private static final Pattern CLASS_NAME = Pattern.compile("(?:[\\p{L}_$][\\p{L}\\p{N}_$]*+\\.)++[\\p{L}_$][\\p{L}\\p{N}_$]*+");
+
+    /**
+     * How long a restart waits for the consumers to stop, as each finishes the records it is handling, before it
+     * leaves the recreation to the moment they have all stopped.
+     */
+    Duration consumersStopTimeout = Duration.ofSeconds(30);
 
     private final BeanContext beanContext;
 
@@ -461,7 +472,7 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
      * @param serdes The serializers, deserializers and serdes the change built, recreated before the registries
      * @param reason Why, for the log
      */
-    private void restartConsumers(boolean typeCaches, List<String> listeners, List<Object> serdes, String reason) {
+    private synchronized void restartConsumers(boolean typeCaches, List<String> listeners, List<Object> serdes, String reason) {
         if (!(beanContext instanceof WatchableBeanContext context)) {
             return;
         }
@@ -492,13 +503,8 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(beanContext.getClassLoader());
         try {
-            if (context.isRecreateSupported()) {
-                // the consumers stop first, waiting for the records they are handling, so that no listener bean is
-                // destroyed, and its pre-destroy methods run, while a consumer still delivers records to it: the
-                // processor, recreated after the listener beans, starts the new consumers on the new listener beans
-                for (BeanRegistration<KafkaConsumerProcessor> registration : beanContext.getActiveBeanRegistrations(KafkaConsumerProcessor.class)) {
-                    registration.bean().stopConsumers();
-                }
+            if (context.isRecreateSupported() && !consumersStopped(typeCaches, listeners, serdes, reason)) {
+                return;
             }
             for (Object bean : beans) {
                 // false for a bean destroyed with one recreated before it, and for all of them in a context that does
@@ -511,6 +517,41 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
         } finally {
             thread.setContextClassLoader(previous);
         }
+    }
+
+    /**
+     * Stops the consumers, waiting for the records they are handling, so that no listener bean is destroyed, and its
+     * pre-destroy methods run, while a consumer still delivers records to it: the processor, recreated after the
+     * listener beans, starts the new consumers on the new listener beans. A listener still handling a record when the
+     * wait ends is not destroyed under it: the restart is done again once every consumer has stopped.
+     *
+     * @return Whether the consumers have stopped, and the restart may go on
+     */
+    private boolean consumersStopped(boolean typeCaches, List<String> listeners, List<Object> serdes, String reason) {
+        List<CompletableFuture<Void>> stopping = new ArrayList<>();
+        for (BeanRegistration<KafkaConsumerProcessor> registration : beanContext.getActiveBeanRegistrations(KafkaConsumerProcessor.class)) {
+            stopping.add(registration.bean().shutdownGracefully());
+        }
+        CompletableFuture<Void> stopped = CompletableFuture.allOf(stopping.toArray(CompletableFuture[]::new));
+        try {
+            stopped.get(consumersStopTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            return true;
+        } catch (TimeoutException e) {
+            LOG.warn("A Kafka listener is still handling a record after {}: the consumers are restarted on the changed listeners once it is handled ({})",
+                consumersStopTimeout, reason);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            // a consumer whose thread ended with an error is not handling a record any more
+            return true;
+        }
+        stopped.whenCompleteAsync((ignored, error) -> {
+            // unless the application stopped meanwhile
+            if (beanContext.isRunning()) {
+                restartConsumers(typeCaches, listeners, serdes, reason);
+            }
+        });
+        return false;
     }
 
     /**
