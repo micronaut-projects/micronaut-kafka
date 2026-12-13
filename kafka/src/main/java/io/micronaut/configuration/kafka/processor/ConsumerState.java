@@ -255,15 +255,19 @@ abstract class ConsumerState {
             }
         };
         Flux<T> counted = result.doFinally(signal -> finish.run());
+        boolean subscribed = false;
         try {
             if (onNext == null) {
                 counted.subscribe();
             } else {
                 counted.subscribe(onNext);
             }
-        } catch (RuntimeException | Error e) {
-            finish.run();
-            throw e;
+            subscribed = true;
+        } finally {
+            if (!subscribed) {
+                // subscribing threw: the result will not terminate to release its count
+                finish.run();
+            }
         }
     }
 
