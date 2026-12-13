@@ -46,6 +46,35 @@ class ConsumerStateSpec extends Specification {
         }
     }
 
+    void "the results a listener returned are finished only once the poll loop has exited and every one of them has terminated"() {
+        given:
+        ConsumerState state = new TestConsumerState(createConsumerInfo(), createConsumer())
+        reactor.core.publisher.Sinks.Empty<Void> first = reactor.core.publisher.Sinks.empty()
+        reactor.core.publisher.Sinks.Empty<Void> second = reactor.core.publisher.Sinks.empty()
+
+        when: 'a result terminates while the poll loop still runs'
+        state.unwaited(first.asMono().flux()).subscribe()
+        first.tryEmitEmpty()
+
+        then: 'the poll loop may still subscribe to another'
+        !state.resultsFinished.done
+
+        when: 'it subscribes to another, then exits'
+        state.unwaited(second.asMono().flux()).subscribe()
+        state.requestShutdown()
+        state.threadPollLoop()
+
+        then: 'the results are not finished while that one runs'
+        state.shutdownFuture.done
+        !state.resultsFinished.done
+
+        when:
+        second.tryEmitEmpty()
+
+        then:
+        state.resultsFinished.done
+    }
+
     void "close waits only once for a consumer that does not close in time"() {
         given:
         ConsumerState state = new TestConsumerState(createConsumerInfo(), createConsumer())

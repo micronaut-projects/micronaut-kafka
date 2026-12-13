@@ -805,9 +805,13 @@ class ReloadBatchListener {
         CountDownLatch latch = hold
         return reactor.core.publisher.Mono.<Void>fromRunnable {
             inFlight = true
-            latch?.await()
+            try {
+                latch?.await()
+            } finally {
+                // before the completion is forwarded: a doFinally would run after the processor saw it
+                inFlight = false
+            }
         }.subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-            .doFinally { inFlight = false }
     }
 
     @PreDestroy

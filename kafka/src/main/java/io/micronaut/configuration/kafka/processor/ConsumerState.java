@@ -61,10 +61,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -114,11 +112,12 @@ abstract class ConsumerState {
     private final AtomicBoolean closeAwaited = new AtomicBoolean();
     private final CompletableFuture<Void> shutdownFuture = new CompletableFuture<>();
     /**
-     * The results of the listener that are subscribed to and not yet terminated: those of a non-blocking listener,
-     * which the poll loop does not wait for.
+     * The poll loop until it exits, and the results of the listener that are subscribed to and not yet terminated:
+     * those of a non-blocking listener, which the poll loop does not wait for. Once the poll loop has exited no result
+     * is subscribed to any more, so the count reaches zero once only.
      */
-    private final AtomicInteger unfinishedResults = new AtomicInteger();
-    private final Queue<CompletableFuture<Void>> resultWaiters = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger unfinishedResults = new AtomicInteger(1);
+    private final CompletableFuture<Void> resultsFinished = new CompletableFuture<>();
 
     protected ConsumerState(
         KafkaConsumerProcessor kafkaConsumerProcessor,
@@ -226,14 +225,13 @@ abstract class ConsumerState {
      * still running, such as the publisher of a non-blocking batch listener
      */
     CompletableFuture<Void> getResultsFinished() {
-        CompletableFuture<Void> finished = new CompletableFuture<>();
-        resultWaiters.add(finished);
-        // read after the waiter is added: a result that finishes after this read completes the waiter
-        if (unfinishedResults.get() == 0) {
-            finished.complete(null);
-            resultWaiters.remove(finished);
+        return resultsFinished;
+    }
+
+    private void resultFinished() {
+        if (unfinishedResults.decrementAndGet() == 0) {
+            resultsFinished.complete(null);
         }
-        return finished;
     }
 
     /**
@@ -246,14 +244,7 @@ abstract class ConsumerState {
     protected final <T> Flux<T> unwaited(Flux<T> result) {
         return result
             .doOnSubscribe(subscription -> unfinishedResults.incrementAndGet())
-            .doFinally(signal -> {
-                if (unfinishedResults.decrementAndGet() == 0 && !resultWaiters.isEmpty()) {
-                    CompletableFuture<Void> waiter;
-                    while ((waiter = resultWaiters.poll()) != null) {
-                        waiter.complete(null);
-                    }
-                }
-            });
+            .doFinally(signal -> resultFinished());
     }
 
     boolean isActive() {
@@ -300,6 +291,8 @@ abstract class ConsumerState {
                 onPollLoopExit();
             } finally {
                 closeComplete();
+                // the poll loop subscribes to no more results
+                resultFinished();
             }
         }
     }
