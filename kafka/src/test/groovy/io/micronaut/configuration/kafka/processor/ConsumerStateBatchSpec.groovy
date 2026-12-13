@@ -22,6 +22,7 @@ import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.RecordDeserializationException
 import spock.lang.Specification
 
+import java.lang.reflect.InvocationTargetException
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
@@ -119,6 +120,61 @@ class ConsumerStateBatchSpec extends Specification {
                     headerValue(record, 'micronaut-kafka-original-offset') == '3'
         }) >> CompletableFuture.completedFuture(null)
         1 * kafkaConsumerProcessor.handleException(_, _)
+    }
+
+    void "SYNC poll commits after publishing the failed batch to the DLQ"() {
+        given:
+        Producer<?, ?> kafkaProducer = Mock(Producer)
+        KafkaConsumerProcessor kafkaConsumerProcessor = Mock(KafkaConsumerProcessor) {
+            getProducer('group', String, String) >> kafkaProducer
+        }
+        ConsumerRecords<?, ?> consumerRecords = dlqBatchRecords()
+        Consumer<?, ?> kafkaConsumer = Mock(Consumer) {
+            subscription() >> Collections.emptySet()
+            poll(_ as Duration) >> consumerRecords
+        }
+        ConsumerStateBatch consumerState = newFailingSyncBatch(kafkaConsumerProcessor, kafkaConsumer)
+
+        when:
+        pollAndProcessRecords(consumerState)
+
+        then:
+        1 * kafkaProducer.send({
+            ProducerRecord<?, ?> record ->
+                record.topic() == 'errors-dlq' &&
+                    headerValue(record, 'micronaut-kafka-exception-message') == 'listener failed' &&
+                    headerValue(record, 'micronaut-kafka-original-topic') == 'source-topic' &&
+                    headerValue(record, 'micronaut-kafka-original-partition') == '1' &&
+                    headerValue(record, 'micronaut-kafka-original-offset') == '3'
+        }) >> CompletableFuture.completedFuture(null)
+        1 * kafkaConsumerProcessor.handleException(_, _)
+
+        then:
+        1 * kafkaConsumer.commitSync()
+        0 * kafkaConsumer.commitAsync(*_)
+    }
+
+    void "SYNC poll does not commit when the DLQ producer lookup fails"() {
+        given:
+        IllegalStateException lookupFailure = new IllegalStateException('producer lookup failed')
+        KafkaConsumerProcessor kafkaConsumerProcessor = Mock(KafkaConsumerProcessor) {
+            getProducer('group', String, String) >> { throw lookupFailure }
+        }
+        ConsumerRecords<?, ?> consumerRecords = dlqBatchRecords()
+        Consumer<?, ?> kafkaConsumer = Mock(Consumer) {
+            subscription() >> Collections.emptySet()
+            poll(_ as Duration) >> consumerRecords
+        }
+        ConsumerStateBatch consumerState = newFailingSyncBatch(kafkaConsumerProcessor, kafkaConsumer)
+
+        when:
+        pollAndProcessRecords(consumerState)
+
+        then:
+        IllegalStateException thrownFailure = thrown()
+        thrownFailure.is(lookupFailure)
+        0 * kafkaConsumer.commitSync(*_)
+        0 * kafkaConsumer.commitAsync(*_)
     }
 
     void "resolveWithErrorStrategy stops on exhausted retry for the failed batch"() {
@@ -358,6 +414,35 @@ class ConsumerStateBatchSpec extends Specification {
         }, _)
         1 * kafkaProducer.commitTransaction()
         0 * kafkaConsumerProcessor.handleException(_, _)
+    }
+
+    private ConsumerStateBatch newFailingSyncBatch(KafkaConsumerProcessor kafkaConsumerProcessor, Consumer<?, ?> kafkaConsumer) {
+        ConsumerRecordBinderRegistry binderRegistry = new ConsumerRecordBinderRegistry(ConversionService.SHARED)
+        kafkaConsumerProcessor.getBatchBinderRegistry() >> new BatchConsumerRecordsBinderRegistry(binderRegistry, ConversionService.SHARED)
+        kafkaConsumerProcessor.interceptRecords(_, _) >> { ConsumerInfo info, ConsumerRecords<?, ?> records -> records }
+        newConsumerStateBatch(
+            kafkaConsumerProcessor,
+            kafkaConsumer,
+            OffsetStrategy.SYNC,
+            kafkaListenerAnnotation(LOG_AND_RESUME_AT_NEXT_RECORD, 'errors-dlq'),
+            executableMethod(Argument.ZERO_ARGUMENTS) { throw new RuntimeException('listener failed') }
+        )
+    }
+
+    private static ConsumerRecords<?, ?> dlqBatchRecords() {
+        new ConsumerRecords<>([(new TopicPartition('source-topic', 1)): [
+            new ConsumerRecord<>('source-topic', 1, 3L, 'key', 'value')
+        ]])
+    }
+
+    private static void pollAndProcessRecords(ConsumerState state) {
+        def method = ConsumerState.getDeclaredMethod('pollAndProcessRecords')
+        method.accessible = true
+        try {
+            method.invoke(state)
+        } catch (InvocationTargetException e) {
+            throw e.cause
+        }
     }
 
     private ConsumerStateBatch newConsumerStateBatch() {

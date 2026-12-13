@@ -303,7 +303,22 @@ final class ConsumerStateSingle extends ConsumerState {
                 return true;
             }
         }
-        if (!publishToDlq(e, consumerRecords, consumerRecord)) {
+        boolean published;
+        try {
+            published = publishToDlq(e, consumerRecords, consumerRecord);
+        } catch (RuntimeException dlqError) {
+            LOG.error(
+                "Error preparing record [topic={}, partition={}, offset={}] for DLQ [{}]: {}",
+                consumerRecord.topic(),
+                consumerRecord.partition(),
+                consumerRecord.offset(),
+                info.dlq,
+                dlqError.getMessage(),
+                dlqError
+            );
+            published = false;
+        }
+        if (!published) {
             retryAfterPublishFailure(consumerRecord);
             return true;
         }

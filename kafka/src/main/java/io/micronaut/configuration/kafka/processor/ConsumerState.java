@@ -753,17 +753,17 @@ abstract class ConsumerState {
     private boolean publishConsumerRecordToDlq(ConsumerRecord<?, ?> consumerRecord, Throwable error) {
         final Object key = consumerRecord.key();
         final Object value = consumerRecord.value();
+        final Producer<?, ?> kafkaProducer = kafkaConsumerProcessor.getProducer(
+            producerClientId(),
+            (Class<?>) (key != null ? key.getClass() : byte[].class),
+            (Class<?>) (value != null ? value.getClass() : byte[].class)
+        );
+        final Headers headers = new RecordHeaders(consumerRecord.headers());
+        populateFailureHeaders(headers, consumerRecord, error, shouldPreserveOriginalHeaders(consumerRecord));
+        final Long timestamp = consumerRecord.timestamp() >= 0 ? consumerRecord.timestamp() : null;
+        final ProducerRecord producerRecord = new ProducerRecord(info.dlq, null, timestamp, key, value, headers);
         final long dlqPublishTimeoutSeconds = DLQ_PUBLISH_TIMEOUT.toSeconds();
         try {
-            final Producer<?, ?> kafkaProducer = kafkaConsumerProcessor.getProducer(
-                producerClientId(),
-                (Class<?>) (key != null ? key.getClass() : byte[].class),
-                (Class<?>) (value != null ? value.getClass() : byte[].class)
-            );
-            final Headers headers = new RecordHeaders(consumerRecord.headers());
-            populateFailureHeaders(headers, consumerRecord, error, shouldPreserveOriginalHeaders(consumerRecord));
-            final Long timestamp = consumerRecord.timestamp() >= 0 ? consumerRecord.timestamp() : null;
-            final ProducerRecord producerRecord = new ProducerRecord(info.dlq, null, timestamp, key, value, headers);
             kafkaProducer.send(producerRecord).get(dlqPublishTimeoutSeconds, TimeUnit.SECONDS);
             return true;
         } catch (TimeoutException dlqError) {
