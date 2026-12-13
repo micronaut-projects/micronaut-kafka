@@ -237,7 +237,10 @@ abstract class ConsumerState {
     /**
      * Subscribes to a result without waiting for it, counting it until it terminates. It is counted before it is
      * subscribed to, on the poll thread: a publisher may deliver its subscription later, on another thread, after the
-     * poll loop exited.
+     * poll loop exited. A result may subscribe to another from its own thread, after the poll loop exited, as a
+     * non-blocking batch listener's does in {@link #handleResultFlux} for each of its values: the other is counted as
+     * it is subscribed to, while the value is handled, so the outer result keeps the count positive until the other
+     * holds a count of its own.
      *
      * @param result The result
      * @param onNext What to do with each of its values, if anything
