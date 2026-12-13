@@ -235,16 +235,33 @@ abstract class ConsumerState {
     }
 
     /**
-     * A result subscribed to without being waited for, counted until it terminates.
+     * Subscribes to a result without waiting for it, counting it until it terminates. It is counted before it is
+     * subscribed to, on the poll thread: a publisher may deliver its subscription later, on another thread, after the
+     * poll loop exited.
      *
      * @param result The result
+     * @param onNext What to do with each of its values, if anything
      * @param <T> The type of its values
-     * @return The result, counted
      */
-    protected final <T> Flux<T> unwaited(Flux<T> result) {
-        return result
-            .doOnSubscribe(subscription -> unfinishedResults.incrementAndGet())
-            .doFinally(signal -> resultFinished());
+    protected final <T> void subscribeUnwaited(Flux<T> result, java.util.function.@Nullable Consumer<? super T> onNext) {
+        unfinishedResults.incrementAndGet();
+        AtomicBoolean finished = new AtomicBoolean();
+        Runnable finish = () -> {
+            if (finished.compareAndSet(false, true)) {
+                resultFinished();
+            }
+        };
+        Flux<T> counted = result.doFinally(signal -> finish.run());
+        try {
+            if (onNext == null) {
+                counted.subscribe();
+            } else {
+                counted.subscribe(onNext);
+            }
+        } catch (RuntimeException | Error e) {
+            finish.run();
+            throw e;
+        }
     }
 
     boolean isActive() {
@@ -524,9 +541,9 @@ abstract class ConsumerState {
                 LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), listRecords);
             }
         } else if (LOG.isTraceEnabled()) {
-            unwaited(recordMetadataProducer).subscribe(recordMetadata -> LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), recordMetadata));
+            subscribeUnwaited(recordMetadataProducer, recordMetadata -> LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), recordMetadata));
         } else {
-            unwaited(recordMetadataProducer).subscribe();
+            subscribeUnwaited(recordMetadataProducer, null);
         }
     }
 

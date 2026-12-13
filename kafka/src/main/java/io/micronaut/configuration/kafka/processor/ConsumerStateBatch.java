@@ -162,7 +162,7 @@ final class ConsumerStateBatch extends ConsumerState {
             if (isBlocking) {
                 resultRecordFlux.blockLast();
             } else {
-                unwaited(resultRecordFlux).subscribe();
+                subscribeUnwaited(resultRecordFlux, null);
             }
         }
     }
