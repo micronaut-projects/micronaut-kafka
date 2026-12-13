@@ -57,6 +57,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -175,6 +176,11 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
     Duration consumersStopTimeout = Duration.ofSeconds(30);
 
     private final BeanContext beanContext;
+
+    /**
+     * The restart that waits for the consumers to stop, guarded by this reloader.
+     */
+    private PendingRestart pending;
 
     /**
      * @param beanContext The context, watched when it can be
@@ -528,6 +534,11 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
      * @return Whether the consumers have stopped, and the restart may go on
      */
     private boolean consumersStopped(boolean typeCaches, List<String> listeners, List<Object> serdes, String reason) {
+        if (pending != null) {
+            // a restart already waits for the same consumers: this change is made with it, in one restart
+            pending.add(typeCaches, listeners, serdes, reason);
+            return false;
+        }
         List<CompletableFuture<Void>> stopping = new ArrayList<>();
         for (BeanRegistration<KafkaConsumerProcessor> registration : beanContext.getActiveBeanRegistrations(KafkaConsumerProcessor.class)) {
             stopping.add(registration.bean().shutdownGracefully());
@@ -545,10 +556,16 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
             // a consumer whose thread ended with an error is not handling a record any more
             return true;
         }
+        PendingRestart restart = new PendingRestart();
+        restart.add(typeCaches, listeners, serdes, reason);
+        pending = restart;
         stopped.whenCompleteAsync((ignored, error) -> {
-            // unless the application stopped meanwhile
-            if (beanContext.isRunning()) {
-                restartConsumers(typeCaches, listeners, serdes, reason);
+            synchronized (this) {
+                pending = null;
+                // unless the application stopped meanwhile
+                if (beanContext.isRunning()) {
+                    restartConsumers(restart.typeCaches, List.copyOf(restart.listeners), restart.serdes, String.join(", ", restart.reasons));
+                }
             }
         });
         return false;
@@ -728,4 +745,22 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
         }
     }
 
+    /**
+     * The changes a restart waits to make for the consumers to stop, made together once they have.
+     */
+    private static final class PendingRestart {
+        private boolean typeCaches;
+        private final Set<String> listeners = new LinkedHashSet<>();
+        private final List<Object> serdes = new ArrayList<>();
+        private final Set<String> reasons = new LinkedHashSet<>();
+
+        void add(boolean typeCaches, List<String> listeners, List<Object> serdes, String reason) {
+            this.typeCaches |= typeCaches;
+            this.listeners.addAll(listeners);
+            for (Object serde : serdes) {
+                DevelopmentKafkaReloader.add(this.serdes, serde);
+            }
+            reasons.add(reason);
+        }
+    }
 }

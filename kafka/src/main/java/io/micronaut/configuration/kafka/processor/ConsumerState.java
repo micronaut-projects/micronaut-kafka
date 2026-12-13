@@ -61,12 +61,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -110,6 +113,12 @@ abstract class ConsumerState {
     private volatile boolean shutdownRequested;
     private final AtomicBoolean closeAwaited = new AtomicBoolean();
     private final CompletableFuture<Void> shutdownFuture = new CompletableFuture<>();
+    /**
+     * The results of the listener that are subscribed to and not yet terminated: those of a non-blocking listener,
+     * which the poll loop does not wait for.
+     */
+    private final AtomicInteger unfinishedResults = new AtomicInteger();
+    private final Queue<CompletableFuture<Void>> resultWaiters = new ConcurrentLinkedQueue<>();
 
     protected ConsumerState(
         KafkaConsumerProcessor kafkaConsumerProcessor,
@@ -210,6 +219,41 @@ abstract class ConsumerState {
 
     CompletableFuture<Void> getShutdownFuture() {
         return shutdownFuture;
+    }
+
+    /**
+     * @return A future completed once no result of the listener that is subscribed to without being waited for is
+     * still running, such as the publisher of a non-blocking batch listener
+     */
+    CompletableFuture<Void> getResultsFinished() {
+        CompletableFuture<Void> finished = new CompletableFuture<>();
+        resultWaiters.add(finished);
+        // read after the waiter is added: a result that finishes after this read completes the waiter
+        if (unfinishedResults.get() == 0) {
+            finished.complete(null);
+            resultWaiters.remove(finished);
+        }
+        return finished;
+    }
+
+    /**
+     * A result subscribed to without being waited for, counted until it terminates.
+     *
+     * @param result The result
+     * @param <T> The type of its values
+     * @return The result, counted
+     */
+    protected final <T> Flux<T> unwaited(Flux<T> result) {
+        return result
+            .doOnSubscribe(subscription -> unfinishedResults.incrementAndGet())
+            .doFinally(signal -> {
+                if (unfinishedResults.decrementAndGet() == 0 && !resultWaiters.isEmpty()) {
+                    CompletableFuture<Void> waiter;
+                    while ((waiter = resultWaiters.poll()) != null) {
+                        waiter.complete(null);
+                    }
+                }
+            });
     }
 
     boolean isActive() {
@@ -487,9 +531,9 @@ abstract class ConsumerState {
                 LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), listRecords);
             }
         } else if (LOG.isTraceEnabled()) {
-            recordMetadataProducer.subscribe(recordMetadata -> LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), recordMetadata));
+            unwaited(recordMetadataProducer).subscribe(recordMetadata -> LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), recordMetadata));
         } else {
-            recordMetadataProducer.subscribe();
+            unwaited(recordMetadataProducer).subscribe();
         }
     }
 

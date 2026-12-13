@@ -46,6 +46,7 @@ class KafkaReloadSpec extends Specification {
     private static final String TOPIC = 'reload-spec-topic'
     private static final String METHOD_TOPIC = 'reload-spec-method-topic'
     private static final String AWARE_TOPIC = 'reload-spec-aware-topic'
+    private static final String BATCH_TOPIC = 'reload-spec-batch-topic'
 
     PollingConditions conditions = new PollingConditions(timeout: 10)
 
@@ -57,6 +58,41 @@ class KafkaReloadSpec extends Specification {
         ReloadListener.handlingOnDestroy.clear()
         ReloadListener.hold = null
         ReloadListener.handling = false
+        ReloadBatchListener.hold = null
+        ReloadBatchListener.inFlight = false
+        ReloadBatchListener.inFlightOnDestroy.clear()
+    }
+
+    void "in development mode a non-blocking batch listener whose publisher has not terminated is recreated only once it has"() {
+        given:
+        ApplicationContext context = devContext(true)
+        context.getBean(Class.forName(RELOADER)).consumersStopTimeout = Duration.ofMillis(200)
+        ReloadBatchListener listener = context.getBean(ReloadBatchListener)
+        conditions.eventually { assert MockConsumers.on(BATCH_TOPIC).findAll { !it.closed() && it.polled }.size() == 1 }
+        MockConsumer<?, ?> batchFirst = MockConsumers.on(BATCH_TOPIC).find { !it.closed() }
+        ReloadBatchListener.hold = new CountDownLatch(1)
+        consume(batchFirst, BATCH_TOPIC, 'held')
+        conditions.eventually { assert ReloadBatchListener.inFlight }
+
+        when: 'the batch listener class is redefined in place while its publisher runs, the poll loop having returned'
+        context.publishEvent(classChange([] as Set, [new ClassChange(ReloadBatchListener.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD))
+
+        then: 'it is not destroyed under its publisher'
+        context.getBean(ReloadBatchListener).is(listener)
+        ReloadBatchListener.inFlightOnDestroy.isEmpty()
+
+        when: 'the publisher terminates'
+        ReloadBatchListener.hold.countDown()
+
+        then: 'the listener is recreated, and destroyed after its publisher terminated'
+        conditions.eventually { assert !context.getBean(ReloadBatchListener).is(listener) }
+        !ReloadBatchListener.inFlightOnDestroy.isEmpty()
+        !ReloadBatchListener.inFlightOnDestroy.contains(true)
+        closed(batchFirst)
+
+        cleanup:
+        ReloadBatchListener.hold?.countDown()
+        context.close()
     }
 
     void "in development mode a listener still handling a record when the wait for the consumers ends is recreated only once it has handled it"() {
@@ -79,6 +115,14 @@ class KafkaReloadSpec extends Specification {
         context.getBean(ConsumerRegistry).is(registry)
         ReloadListener.handlingOnDestroy.isEmpty()
 
+        when: 'another listener class is redefined in place while the restart waits'
+        ReloadMethodListener methodListener = context.getBean(ReloadMethodListener)
+        int consumers = MockConsumers.mine().size()
+        context.publishEvent(classChange([] as Set, [new ClassChange(ReloadMethodListener.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD))
+
+        then: 'it waits with the first'
+        context.getBean(ReloadMethodListener).is(methodListener)
+
         when: 'it has handled the record'
         ReloadListener.hold.countDown()
 
@@ -93,6 +137,10 @@ class KafkaReloadSpec extends Specification {
         listener.received == ['slow']
         MockConsumer<?, ?> second = polling()
         !second.is(first)
+
+        and: 'both changes are made in one restart'
+        !context.getBean(ReloadMethodListener).is(methodListener)
+        restarts(consumers) == 1
 
         cleanup:
         ReloadListener.hold?.countDown()
@@ -619,11 +667,15 @@ class KafkaReloadSpec extends Specification {
     }
 
     private static boolean consume(MockConsumer<?, ?> consumer, String value) {
-        TopicPartition partition = new TopicPartition(TOPIC, 0)
+        return consume(consumer, TOPIC, value)
+    }
+
+    private static boolean consume(MockConsumer<?, ?> consumer, String topic, String value) {
+        TopicPartition partition = new TopicPartition(topic, 0)
         consumer.schedulePollTask {
             consumer.rebalance([partition])
             consumer.updateBeginningOffsets([(partition): 0L])
-            consumer.addRecord(new ConsumerRecord(TOPIC, 0, 0L, null, value))
+            consumer.addRecord(new ConsumerRecord(topic, 0, 0L, null, value))
         }
         return true
     }
@@ -735,6 +787,32 @@ class ReloadListener {
     void destroy() {
         handlingOnDestroy.add(handling)
         consumersOpenOnDestroy.add(MockConsumers.mine().any { !it.closed() })
+    }
+}
+
+@KafkaListener(offsetReset = OffsetReset.EARLIEST, groupId = 'reload-spec-batch', batch = true)
+@Requires(property = 'spec.name', value = 'KafkaReloadSpec')
+class ReloadBatchListener {
+    // for each destroyed listener, whether its publisher was still running as it was destroyed
+    static final List<Boolean> inFlightOnDestroy = new CopyOnWriteArrayList<>()
+    // what the publisher of a batch waits for before it terminates
+    static volatile CountDownLatch hold
+    static volatile boolean inFlight
+
+    // a publisher that the poll loop subscribes to and does not wait for
+    @Topic('reload-spec-batch-topic')
+    reactor.core.publisher.Mono<Void> receive(List<String> values) {
+        CountDownLatch latch = hold
+        return reactor.core.publisher.Mono.<Void>fromRunnable {
+            inFlight = true
+            latch?.await()
+        }.subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .doFinally { inFlight = false }
+    }
+
+    @PreDestroy
+    void destroy() {
+        inFlightOnDestroy.add(inFlight)
     }
 }
 
