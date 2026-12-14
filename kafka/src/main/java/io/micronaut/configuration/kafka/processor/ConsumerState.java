@@ -67,6 +67,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -110,6 +111,13 @@ abstract class ConsumerState {
     private volatile boolean shutdownRequested;
     private final AtomicBoolean closeAwaited = new AtomicBoolean();
     private final CompletableFuture<Void> shutdownFuture = new CompletableFuture<>();
+    /**
+     * The poll loop until it exits, and the results of the listener that are subscribed to and not yet terminated:
+     * those of a non-blocking listener, which the poll loop does not wait for. Once the poll loop has exited no result
+     * is subscribed to any more, so the count reaches zero once only.
+     */
+    private final AtomicInteger unfinishedResults = new AtomicInteger(1);
+    private final CompletableFuture<Void> resultsFinished = new CompletableFuture<>();
 
     protected ConsumerState(
         KafkaConsumerProcessor kafkaConsumerProcessor,
@@ -212,6 +220,57 @@ abstract class ConsumerState {
         return shutdownFuture;
     }
 
+    /**
+     * @return A future completed once no result of the listener that is subscribed to without being waited for is
+     * still running, such as the publisher of a non-blocking batch listener
+     */
+    CompletableFuture<Void> getResultsFinished() {
+        return resultsFinished;
+    }
+
+    private void resultFinished() {
+        if (unfinishedResults.decrementAndGet() == 0) {
+            resultsFinished.complete(null);
+        }
+    }
+
+    /**
+     * Subscribes to a result without waiting for it, counting it until it terminates. It is counted before it is
+     * subscribed to, on the poll thread: a publisher may deliver its subscription later, on another thread, after the
+     * poll loop exited. A result may subscribe to another from its own thread, after the poll loop exited, as a
+     * non-blocking batch listener's does in {@link #handleResultFlux} for each of its values: the other is counted as
+     * it is subscribed to, while the value is handled, so the outer result keeps the count positive until the other
+     * holds a count of its own.
+     *
+     * @param result The result
+     * @param onNext What to do with each of its values, if anything
+     * @param <T> The type of its values
+     */
+    protected final <T> void subscribeUnwaited(Flux<T> result, java.util.function.@Nullable Consumer<? super T> onNext) {
+        unfinishedResults.incrementAndGet();
+        AtomicBoolean finished = new AtomicBoolean();
+        Runnable finish = () -> {
+            if (finished.compareAndSet(false, true)) {
+                resultFinished();
+            }
+        };
+        Flux<T> counted = result.doFinally(signal -> finish.run());
+        boolean subscribed = false;
+        try {
+            if (onNext == null) {
+                counted.subscribe();
+            } else {
+                counted.subscribe(onNext);
+            }
+            subscribed = true;
+        } finally {
+            if (!subscribed) {
+                // subscribing threw: the result will not terminate to release its count
+                finish.run();
+            }
+        }
+    }
+
     boolean isActive() {
         return !shutdownFuture.isDone();
     }
@@ -256,6 +315,8 @@ abstract class ConsumerState {
                 onPollLoopExit();
             } finally {
                 closeComplete();
+                // the poll loop subscribes to no more results
+                resultFinished();
             }
         }
     }
@@ -487,9 +548,9 @@ abstract class ConsumerState {
                 LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), listRecords);
             }
         } else if (LOG.isTraceEnabled()) {
-            recordMetadataProducer.subscribe(recordMetadata -> LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), recordMetadata));
+            subscribeUnwaited(recordMetadataProducer, recordMetadata -> LOG.trace("Method [{}] produced record metadata: {}", info.logMethod(topic), recordMetadata));
         } else {
-            recordMetadataProducer.subscribe();
+            subscribeUnwaited(recordMetadataProducer, null);
         }
     }
 

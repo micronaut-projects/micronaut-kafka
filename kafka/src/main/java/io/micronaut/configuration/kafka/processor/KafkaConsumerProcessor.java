@@ -377,8 +377,9 @@ class KafkaConsumerProcessor
         }
         consumerStates.forEach(ConsumerState::requestShutdown);
         consumerStates.forEach(ConsumerState::wakeUp);
+        // and the results of a non-blocking listener that the poll loop did not wait for
         return CompletableFuture.allOf(consumerStates.stream()
-            .map(ConsumerState::getShutdownFuture)
+            .map(state -> state.getShutdownFuture().thenCompose(stopped -> state.getResultsFinished()))
             .toArray(CompletableFuture[]::new));
     }
 
