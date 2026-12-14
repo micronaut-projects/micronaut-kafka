@@ -161,7 +161,9 @@
         
         <div class="toc-item" style="margin-left:10px" id="toc-item-kafkaNewTopics"><a href="#kafkaNewTopics"><strong>8.4</strong><span>Creating New Topics</span></a></div>
         
-        <div class="toc-item" style="margin-left:10px" id="toc-item-kafkaDisabled"><a href="#kafkaDisabled"><strong>8.5</strong><span>Disabling Micronaut-Kafka</span></a></div>
+        <div class="toc-item" style="margin-left:10px" id="toc-item-kafkaDevelopmentMode"><a href="#kafkaDevelopmentMode"><strong>8.5</strong><span>Development Mode</span></a></div>
+        
+        <div class="toc-item" style="margin-left:10px" id="toc-item-kafkaDisabled"><a href="#kafkaDisabled"><strong>8.6</strong><span>Disabling Micronaut-Kafka</span></a></div>
         
         <div class="toc-item" style="margin-left:0px" id="toc-item-kafkaStreams"><a href="#kafkaStreams"><strong>9</strong><span>Kafka Streams</span></a></div>
         
@@ -7595,15 +7597,15 @@ class RetryTopicProductDltListener {
 </thead>
 <tbody>
 <tr>
-<td class="tableblock halign-left valign-top"><p class="tableblock"><code>kafka.default-listener-exception-handler.skip-record-on-deserialization-failure</code></p></td>
-<td class="tableblock halign-left valign-top"><p class="tableblock">boolean</p></td>
-<td class="tableblock halign-left valign-top"><p class="tableblock">Whether to skip record on deserialization failure. Default value true</p></td>
-<td class="tableblock halign-left valign-top"></td>
-</tr>
-<tr>
 <td class="tableblock halign-left valign-top"><p class="tableblock"><code>kafka.default-listener-exception-handler.commit-record-on-deserialization-failure</code></p></td>
 <td class="tableblock halign-left valign-top"><p class="tableblock">boolean</p></td>
 <td class="tableblock halign-left valign-top"><p class="tableblock">Whether to commit record on deserialization failure. Default value false</p></td>
+<td class="tableblock halign-left valign-top"></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>kafka.default-listener-exception-handler.skip-record-on-deserialization-failure</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock">boolean</p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock">Whether to skip record on deserialization failure. Default value true</p></td>
 <td class="tableblock halign-left valign-top"></td>
 </tr>
 </tbody>
@@ -8009,7 +8011,38 @@ Creating topics is not a transactional operation, so it may succeed for some top
 </div>
 </div>
 
-<h2 id="kafkaDisabled"><a class="anchor" href="#kafkaDisabled"></a>8.5 Disabling Micronaut-Kafka</h2>
+<h2 id="kafkaDevelopmentMode"><a class="anchor" href="#kafkaDevelopmentMode"></a>8.5 Development Mode</h2>
+
+<div class='contribute-btn'>
+    <button type='button' class='btn btn-default' onclick='window.location.href="https://github.com/micronaut-projects/micronaut-kafka/edit/6.4.x/src/main/docs/guide/kafkaApplications/kafkaDevelopmentMode.adoc"'>
+        <i class='fa fa-pencil-square-o'></i> Improve this doc
+    </button>
+</div>
+
+
+<div class="paragraph">
+<p>In development mode (<code>./gradlew mnDev</code> or <code>mvn mn:dev</code>), Micronaut Kafka follows the changes of the application without a restart where it can.</p>
+</div>
+<div class="paragraph">
+<p><strong>Consumers.</strong> A change of a <code>@KafkaListener</code> class applied in place, or a listener bean definition added or removed, stops the consumers, waiting for the records they are handling, then recreates the changed listener beans and the processor that runs the consumers, which starts them again on the new listener beans. A listener bean is thus never destroyed while a consumer still delivers records to it: when a listener is still handling a record after 30 seconds, or the publisher a non-blocking listener returned has not terminated, a warning is logged and the listener beans are recreated once it has, with any change made meanwhile in the same restart. The processor has no way to stop the consumers of one bean, so editing a single listener restarts <strong>every</strong> consumer of the application. Each consumer leaves its group as it stops and its replacement joins again, so a restart can trigger rebalances, which the other members of the group, in other processes too, take part in: the departures and the rejoins may happen in separate rounds.</p>
+</div>
+<div class="paragraph">
+<p>A change of a serializer, deserializer, serde, serde registry, a factory that produces one of these, or a <code>@KafkaClient</code>, recreates the serde and producer registries, the clients, and the processor, so the consumers restart as well. A serde bean the change built, such as the product of a changed factory method, is recreated first, so that the registries receive the new one.</p>
+</div>
+<div class="paragraph">
+<p><strong>Streams.</strong> A Kafka Streams topology is built once, so a change applied in place of a class it is built from closes the streams, leaving their groups, and builds them again. These classes are a <code>KStream</code>, <code>KTable</code> or <code>GlobalKTable</code> bean, the factory that declares it, their superclasses, and the beans either received, such as a bean a factory delegates the topology to. The factory and the beans it received that the change touches are created again before the topology is, so that a value one of them computed as it was created, such as a topic name, is that of the new code. A topology bean definition added or removed rebuilds the streams too.</p>
+</div>
+<div class="paragraph">
+<p>The consumers, producers and streams are built again with the classloader of the application as the context classloader, so a class the configuration names, such as a <code>kafka.metric.reporters</code> class of the application, is found. A restart of the consumers, or a rebuild of the streams, that fails is logged as an error: the consumers or streams not built again stay stopped until the application restarts.</p>
+</div>
+<div class="paragraph">
+<p><strong>Restarts.</strong> A change that restarts the application, such as a change of configuration under <code>kafka</code>, builds new consumers and streams in the new context, after the old ones leave their groups.</p>
+</div>
+<div class="paragraph">
+<p><strong>Admin client.</strong> The admin client is retained across a restart, with its connections, until a change under <code>kafka</code> releases it. In development mode it is built from the properties under <code>kafka</code> as they are configured. When a bean or a factory method replaces the <code>KafkaDefaultConfiguration</code> bean, or a <code>BeanCreatedEventListener</code> of it, or of any type it is assignable to, <code>Object</code> included, may change it, such as to set other bootstrap servers, the admin client is built from that bean instead, as the consumers and producers are, and is not retained. The same holds when a <code>TypeConverter</code> of the application gives a value under <code>kafka</code> another string than Micronaut&#8217;s own conversion does, such as a typed <code>kafka.bootstrap.servers</code> value, or when a property source supplies a map for <code>kafka</code> as a whole, such as <code>kafka</code> → <code>bootstrap</code> → <code>servers</code>: the admin client is then built from <code>KafkaDefaultConfiguration</code> and recreated on each restart. It is not retained while its configuration names a class of the application, such as a metric reporter or a SASL callback handler, which would keep the previous version of the application running.</p>
+</div>
+
+<h2 id="kafkaDisabled"><a class="anchor" href="#kafkaDisabled"></a>8.6 Disabling Micronaut-Kafka</h2>
 
 <div class='contribute-btn'>
     <button type='button' class='btn btn-default' onclick='window.location.href="https://github.com/micronaut-projects/micronaut-kafka/edit/6.4.x/src/main/docs/guide/kafkaApplications/kafkaDisabled.adoc"'>
