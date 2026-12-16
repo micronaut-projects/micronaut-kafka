@@ -35,13 +35,17 @@ import java.util.concurrent.ScheduledExecutorService
 
 class KafkaConsumerProcessorGracefulShutdownSpec extends Specification {
 
-    void "shutdownGracefully wakes consumers and waits for their shutdown futures"() {
+    void "shutdownGracefully wakes consumers and waits for their shutdown futures, then for the results they did not wait for"() {
         given:
         KafkaConsumerProcessor processor = newKafkaConsumerProcessor()
         ConsumerState first = Mock()
         ConsumerState second = Mock()
         CompletableFuture<Void> firstFuture = new CompletableFuture<>()
         CompletableFuture<Void> secondFuture = new CompletableFuture<>()
+        // the second still runs the publisher of a non-blocking listener as its poll loop ends
+        CompletableFuture<Void> secondResults = new CompletableFuture<>()
+        first.getResultsFinished() >> CompletableFuture.completedFuture(null)
+        second.getResultsFinished() >> secondResults
         processor.@consumers.put('first', first)
         processor.@consumers.put('second', second)
 
@@ -65,6 +69,12 @@ class KafkaConsumerProcessorGracefulShutdownSpec extends Specification {
 
         when:
         secondFuture.complete(null)
+
+        then:
+        !shutdown.done
+
+        when:
+        secondResults.complete(null)
 
         then:
         shutdown.get() == null

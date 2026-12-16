@@ -10,3 +10,12 @@ configurations.all {
         preferProjectModules()
     }
 }
+
+if (System.getenv("SONAR_TOKEN") != null) {
+    sonar {
+        properties {
+            // nothing tests the scripts of the CI workflows, so their lines do not count towards coverage
+            property "sonar.coverage.exclusions", ".github/**"
+        }
+    }
+}
