@@ -46,6 +46,64 @@ class ConsumerStateSpec extends Specification {
         }
     }
 
+    void "the results a listener returned are finished only once the poll loop has exited and every one of them has terminated"() {
+        given:
+        ConsumerState state = new TestConsumerState(createConsumerInfo(), createConsumer())
+        reactor.core.publisher.Sinks.Empty<Void> first = reactor.core.publisher.Sinks.empty()
+        reactor.core.publisher.Sinks.Empty<Void> second = reactor.core.publisher.Sinks.empty()
+
+        when: 'a result terminates while the poll loop still runs'
+        state.subscribeUnwaited(first.asMono().flux(), null)
+        first.tryEmitEmpty()
+
+        then: 'the poll loop may still subscribe to another'
+        !state.resultsFinished.done
+
+        when: 'it subscribes to another, then exits'
+        state.subscribeUnwaited(second.asMono().flux(), null)
+        state.requestShutdown()
+        state.threadPollLoop()
+
+        then: 'the results are not finished while that one runs'
+        state.shutdownFuture.done
+        !state.resultsFinished.done
+
+        when:
+        second.tryEmitEmpty()
+
+        then:
+        state.resultsFinished.done
+    }
+
+    void "a result whose publisher delivers its subscription only after the poll loop exited is still waited for"() {
+        given:
+        ConsumerState state = new TestConsumerState(createConsumerInfo(), createConsumer())
+        CountDownLatch executorHeld = new CountDownLatch(1)
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        executor.execute { executorHeld.await() }
+        java.util.concurrent.SubmissionPublisher<String> publisher = new java.util.concurrent.SubmissionPublisher<>(executor, 1)
+
+        when: 'the poll loop subscribes to a publisher whose executor is held, then exits'
+        state.subscribeUnwaited(reactor.adapter.JdkFlowAdapter.flowPublisherToFlux(publisher), null)
+        state.requestShutdown()
+        state.threadPollLoop()
+
+        then: 'the result is counted though its subscription has not arrived'
+        state.shutdownFuture.done
+        !state.resultsFinished.done
+
+        when: 'the executor delivers the subscription and the publisher completes'
+        executorHeld.countDown()
+        publisher.close()
+
+        then:
+        state.resultsFinished.get(5, java.util.concurrent.TimeUnit.SECONDS) == null
+
+        cleanup:
+        executorHeld.countDown()
+        executor.shutdownNow()
+    }
+
     void "close waits only once for a consumer that does not close in time"() {
         given:
         ConsumerState state = new TestConsumerState(createConsumerInfo(), createConsumer())

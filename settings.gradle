@@ -47,3 +47,4 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
+include 'test-suite-dev-reload'
