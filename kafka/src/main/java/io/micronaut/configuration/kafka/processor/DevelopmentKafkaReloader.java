@@ -188,6 +188,9 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
     private final BeanContext beanContext;
     // Only IDs survive a reload. Consumers and callbacks may reference the previous classloader.
     private final Set<String> pendingRuntimeIds = new LinkedHashSet<>();
+    // Guarded by pendingRuntimeIds. Deliver events in order without blocking bean recreation on an owner.
+    private long registrarGeneration;
+    private CompletableFuture<Void> registrarNotifications = CompletableFuture.completedFuture(null);
 
     /**
      * The restart that waits for the consumers to stop, guarded by this reloader.
@@ -211,6 +214,9 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
     public KafkaConsumerProcessor onPreDestroy(BeanPreDestroyEvent<KafkaConsumerProcessor> event) {
         KafkaConsumerProcessor processor = event.getBean();
         if (isReloadContextRunning()) {
+            synchronized (pendingRuntimeIds) {
+                registrarGeneration++;
+            }
             Set<String> ids = processor.stopAcceptingRegistrationsForReload();
             synchronized (pendingRuntimeIds) {
                 pendingRuntimeIds.addAll(ids);
@@ -221,19 +227,29 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
 
     @Override
     public KafkaConsumerProcessor onCreated(BeanCreatedEvent<KafkaConsumerProcessor> event) {
-        boolean restoreRegistrations;
+        long generation;
         synchronized (pendingRuntimeIds) {
-            restoreRegistrations = !pendingRuntimeIds.isEmpty();
+            if (pendingRuntimeIds.isEmpty()) {
+                return event.getBean();
+            }
+            generation = registrarGeneration;
         }
-        if (restoreRegistrations && isReloadContextRunning()) {
+        if (isReloadContextRunning()) {
             // Resolve the replacement on another thread, after the context publishes the new singleton.
-            beanContext.getBean(ExecutorService.class, Qualifiers.byName(TaskExecutors.SCHEDULED))
-                .execute(this::publishRegistrarReload);
+            ExecutorService executor = beanContext.getBean(ExecutorService.class, Qualifiers.byName(TaskExecutors.SCHEDULED));
+            synchronized (pendingRuntimeIds) {
+                registrarNotifications = registrarNotifications
+                    .thenRunAsync(() -> publishRegistrarReload(generation), executor)
+                    .exceptionally(failure -> {
+                        LOG.error("Could not notify runtime Kafka consumer owners after a reload", failure);
+                        return null;
+                    });
+            }
         }
         return event.getBean();
     }
 
-    private void publishRegistrarReload() {
+    private void publishRegistrarReload(long generation) {
         if (!isReloadContextRunning()) {
             return;
         }
@@ -244,14 +260,18 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
             KafkaConsumerProcessor replacement = beanContext.getBean(KafkaConsumerProcessor.class);
             Set<String> ids;
             synchronized (pendingRuntimeIds) {
+                if (generation != registrarGeneration) {
+                    return;
+                }
                 ids = Set.copyOf(pendingRuntimeIds);
-                pendingRuntimeIds.clear();
             }
-            if (!ids.isEmpty()) {
-                beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, ids));
+            beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, ids));
+            synchronized (pendingRuntimeIds) {
+                // A replacement during delivery needs the same IDs, even if no owner registered in time.
+                if (generation == registrarGeneration) {
+                    pendingRuntimeIds.clear();
+                }
             }
-        } catch (RuntimeException | LinkageError e) {
-            LOG.error("Could not notify runtime Kafka consumer owners after a reload", e);
         } finally {
             thread.setContextClassLoader(previous);
         }

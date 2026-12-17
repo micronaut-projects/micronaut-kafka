@@ -57,6 +57,7 @@ import io.micronaut.core.async.publisher.Publishers;
 import io.micronaut.core.bind.annotation.Bindable;
 import io.micronaut.core.naming.NameUtils;
 import io.micronaut.core.order.OrderUtil;
+import io.micronaut.core.propagation.PropagatedContext;
 import io.micronaut.core.type.Argument;
 import io.micronaut.core.util.ArgumentUtils;
 import io.micronaut.core.util.CollectionUtils;
@@ -857,7 +858,8 @@ class KafkaConsumerProcessor
                 manager.registerConsumerForGroupDeletion(info.clientId, state);
                 manager.registerConsumerGroupIdForDeletion(info.groupId);
             }
-            executorService.submit(state::threadPollLoop);
+            // The poll loop outlives the operation that registered the consumer.
+            PropagatedContext.empty().propagate(() -> executorService.submit(state::threadPollLoop));
         } catch (RuntimeException | Error e) {
             consumers.remove(info.clientId, state);
             throw e;

@@ -40,6 +40,7 @@ import spock.util.concurrent.PollingConditions
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The development reloader over consumers that are {@link MockConsumer}s: no broker is needed.
@@ -91,6 +92,51 @@ class KafkaReloadSpec extends Specification {
 
         where:
         changed << [ReloadListener, ReloadSerializer]
+    }
+
+    void "a second reload restores runtime consumers when the first owner pauses #phase registration"() {
+        given:
+        ApplicationContext context = devContext(true, ['spec.runtime-consumer': true])
+        def owner = context.getBean(RuntimeConsumerOwner)
+        owner.register(context.getBean(ConsumerRegistrar))
+        def first = owner.current
+        conditions.eventually { assert first.polled }
+        def restoring = new CountDownLatch(1)
+        def resume = new CountDownLatch(1)
+        owner.onRegistration = { String step ->
+            if (step != phase) {
+                return
+            }
+            restoring.countDown()
+            assert resume.await(10, TimeUnit.SECONDS)
+        }
+
+        when: 'a second reload replaces the registrar while the owner is handling its event'
+        context.recreate(context.getBean(ConsumerRegistry))
+        assert restoring.await(5, TimeUnit.SECONDS)
+        def intermediate = context.getBean(ConsumerRegistry)
+        context.recreate(intermediate)
+        def latest = context.getBean(ConsumerRegistry)
+        resume.countDown()
+
+        then:
+        closed(first)
+        !latest.is(intermediate)
+        conditions.eventually {
+            assert owner.reloads.size() == completedRegistrations
+            assert latest.getConsumer('runtime').is(owner.current)
+        }
+        consume(owner.current, 'runtime-topic', 'after overlapping reloads')
+        conditions.eventually { assert owner.received == ['after overlapping reloads'] }
+
+        cleanup:
+        resume.countDown()
+        context.close()
+
+        where:
+        phase    | completedRegistrations
+        'before' | 1
+        'after'  | 2
     }
 
     void "in development mode a non-blocking batch listener whose publisher has not terminated is recreated only once it has"() {
@@ -754,10 +800,19 @@ class RuntimeConsumerOwner {
     final List<Set<String>> reloads = new CopyOnWriteArrayList<>()
     final List<String> received = new CopyOnWriteArrayList<>()
     PollingMockConsumer<String, String> current
+    Closure onRegistration
 
     void register(ConsumerRegistrar registrar) {
-        current = new PollingMockConsumer<>()
-        registrar.register('runtime', current, 'runtime-topic', OffsetStrategy.AUTO, { received.add(it.value()) }, null)
+        def consumer = new PollingMockConsumer<String, String>()
+        try {
+            onRegistration?.call('before')
+            registrar.register('runtime', consumer, 'runtime-topic', OffsetStrategy.AUTO, { received.add(it.value()) }, null)
+            current = consumer
+        } catch (Exception e) {
+            consumer.close()
+            throw e
+        }
+        onRegistration?.call('after')
     }
 
     @EventListener

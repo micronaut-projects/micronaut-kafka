@@ -7,6 +7,8 @@ import io.micronaut.configuration.kafka.event.KafkaConsumerSubscribedEvent
 import io.micronaut.context.ApplicationContext
 import io.micronaut.context.annotation.Replaces
 import io.micronaut.context.annotation.Requires
+import io.micronaut.core.propagation.PropagatedContext
+import io.micronaut.core.propagation.PropagatedContextElement
 import io.micronaut.runtime.event.annotation.EventListener
 import jakarta.inject.Singleton
 import org.apache.kafka.clients.consumer.Consumer
@@ -70,6 +72,28 @@ class ConsumerRegistrarSpec extends Specification {
 
         then:
         consumer.closed()
+    }
+
+    void "polling does not inherit the context of the operation registering the consumer"() {
+        given:
+        def marker = new RegistrationMarker()
+        def seen = new LinkedBlockingQueue<Boolean>()
+
+        when:
+        PropagatedContext.getOrEmpty().plus(marker).propagate({
+            registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {
+                seen.add(PropagatedContext.getOrEmpty().find(RegistrationMarker).isPresent())
+            }, null)
+            assert PropagatedContext.getOrEmpty().find(RegistrationMarker).get().is(marker)
+        } as Runnable)
+        enqueueRecords(2)
+
+        then:
+        seen.poll(5, TimeUnit.SECONDS) == false
+        seen.poll(5, TimeUnit.SECONDS) == false
+    }
+
+    private static class RegistrationMarker implements PropagatedContextElement {
     }
 
     void "a failed callback reports the error and processes the rest of the same poll"() {
