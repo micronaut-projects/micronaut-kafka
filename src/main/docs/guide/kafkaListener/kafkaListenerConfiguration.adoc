@@ -110,3 +110,18 @@ Use `isolation` member to define if you want to receive messages that haven't be
 ==== Custom offset strategy
 
 There is a special offset strategy `OffsetStrategy.SEND_TO_TRANSACTION` that can only be used with an associated producer, only applicable when `SendTo` is used.
+
+=== Registering a consumer at runtime
+
+Inject api:configuration.kafka.ConsumerRegistrar[] to start a preconfigured Kafka consumer when the topic or group becomes known at runtime.
+The following helper sets the group and disables Kafka auto-commit so Micronaut can commit synchronously after each successful record.
+
+snippet::io.micronaut.kafka.docs.consumer.config.ProgrammaticConsumerTest[tags=register, indent=0]
+
+The first argument to `register` is a unique ID for lookup, pause and resume through api:configuration.kafka.ConsumerRegistry[].
+The callback receives one Kafka `ConsumerRecord` at a time on the polling thread.
+Pass a api:configuration.kafka.exceptions.KafkaListenerExceptionHandler[] as the last argument to handle errors locally, or pass `null` to use the application handler.
+
+Use a fresh consumer for each registration. After registration succeeds, Micronaut polls and closes the consumer at application shutdown.
+If registration fails, close the consumer yourself as shown above.
+Enable Kafka auto-commit only with `OffsetStrategy.AUTO`. Transactional forwarding with `SEND_TO_TRANSACTION` requires an annotated listener.
