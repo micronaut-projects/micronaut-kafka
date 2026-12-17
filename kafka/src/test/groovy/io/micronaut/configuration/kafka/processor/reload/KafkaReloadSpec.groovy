@@ -94,6 +94,45 @@ class KafkaReloadSpec extends Specification {
         changed << [ReloadListener, ReloadSerializer]
     }
 
+    void "a new annotated listener skips a runtime ID pending restoration"() {
+        given:
+        ApplicationContext context = devContext(true, ['spec.runtime-consumer': true])
+        def owner = context.getBean(RuntimeConsumerOwner)
+        int next = context.getBean(ConsumerRegistry).consumerIds
+            .findAll { it.startsWith('kafka-consumer-') }
+            .collect { it.tokenize('-').last().toInteger() }
+            .max() + 1
+        owner.id = "kafka-consumer-${next}"
+        owner.register(context.getBean(ConsumerRegistrar))
+        def restoring = new CountDownLatch(1)
+        def resume = new CountDownLatch(1)
+        owner.onRegistration = { String step ->
+            if (step == 'before') {
+                restoring.countDown()
+                assert resume.await(10, TimeUnit.SECONDS)
+            }
+        }
+
+        when:
+        context.recreate(context.getBean(ConsumerRegistry))
+        assert restoring.await(5, TimeUnit.SECONDS)
+        def replacement = context.getBean(ConsumerRegistry)
+        def definition = context.getBeanDefinition(ReloadListener)
+        replacement.process(definition, definition.getRequiredMethod('receive', String))
+        resume.countDown()
+
+        then:
+        replacement.getConsumerSubscription("kafka-consumer-${next + 1}") == [TOPIC] as Set
+        conditions.eventually {
+            assert owner.reloads == [[owner.id] as Set]
+            assert replacement.getConsumer(owner.id).is(owner.current)
+        }
+
+        cleanup:
+        resume.countDown()
+        context.close()
+    }
+
     void "a second reload restores runtime consumers when the first owner pauses #phase registration"() {
         given:
         ApplicationContext context = devContext(true, ['spec.runtime-consumer': true])
@@ -797,6 +836,7 @@ class KafkaReloadSpec extends Specification {
 @Requires(property = 'spec.name', value = 'KafkaReloadSpec')
 @Requires(property = 'spec.runtime-consumer')
 class RuntimeConsumerOwner {
+    String id = 'runtime'
     final List<Set<String>> reloads = new CopyOnWriteArrayList<>()
     final List<String> received = new CopyOnWriteArrayList<>()
     PollingMockConsumer<String, String> current
@@ -806,7 +846,7 @@ class RuntimeConsumerOwner {
         def consumer = new PollingMockConsumer<String, String>()
         try {
             onRegistration?.call('before')
-            registrar.register('runtime', consumer, 'runtime-topic', OffsetStrategy.AUTO, { received.add(it.value()) }, null)
+            registrar.register(id, consumer, 'runtime-topic', OffsetStrategy.AUTO, { received.add(it.value()) }, null)
             current = consumer
         } catch (Exception e) {
             consumer.close()
@@ -817,7 +857,7 @@ class RuntimeConsumerOwner {
 
     @EventListener
     void onReload(KafkaConsumerRegistrarReloadedEvent event) {
-        if (event.consumerIds.contains('runtime')) {
+        if (event.consumerIds.contains(id)) {
             register(event.source)
         }
         reloads.add(event.consumerIds)

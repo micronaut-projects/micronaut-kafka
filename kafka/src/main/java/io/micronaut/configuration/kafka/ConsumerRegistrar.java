@@ -23,6 +23,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -53,10 +54,35 @@ public interface ConsumerRegistrar {
      * @param <K> Key type
      * @param <V> Value type
      * @throws IllegalArgumentException If the ID is in use or the ID or topic is blank
-     * @throws IllegalStateException If the registrar is shutting down
+     * @throws IllegalStateException If the registrar is shutting down or no polling worker is available within one second
+     * @since 6.4.0
+     */
+    default <K, V> void register(String id, org.apache.kafka.clients.consumer.Consumer<K, V> consumer,
+                                 String topic, OffsetStrategy offsetStrategy, Consumer<ConsumerRecord<K, V>> listener,
+                                 @Nullable KafkaListenerExceptionHandler exceptionHandler) {
+        register(id, consumer, Map.of(), topic, offsetStrategy, listener, exceptionHandler);
+    }
+
+    /**
+     * Registers a consumer with the same ownership and polling rules as
+     * {@link #register(String, org.apache.kafka.clients.consumer.Consumer, String, OffsetStrategy, Consumer, KafkaListenerExceptionHandler)}.
+     * The registrar reads only {@code partition.assignment.strategy} for commit error handling.
+     * It does not reconfigure the consumer or retain the configuration.
+     *
+     * @param id Unique identifier in {@link ConsumerRegistry}
+     * @param consumer Fresh consumer with a configured group
+     * @param configuration Configuration used to create the consumer
+     * @param topic Topic to subscribe to
+     * @param offsetStrategy Commit policy, excluding SEND_TO_TRANSACTION
+     * @param listener Synchronous callback invoked on the polling thread
+     * @param exceptionHandler Local exception handler, or null for the application handler
+     * @param <K> Key type
+     * @param <V> Value type
+     * @throws IllegalArgumentException If the ID is in use or the ID or topic is blank
+     * @throws IllegalStateException If the registrar is shutting down or no polling worker is available within one second
      * @since 6.4.0
      */
     <K, V> void register(String id, org.apache.kafka.clients.consumer.Consumer<K, V> consumer,
-                         String topic, OffsetStrategy offsetStrategy, Consumer<ConsumerRecord<K, V>> listener,
-                         @Nullable KafkaListenerExceptionHandler exceptionHandler);
+                         Map<?, ?> configuration, String topic, OffsetStrategy offsetStrategy,
+                         Consumer<ConsumerRecord<K, V>> listener, @Nullable KafkaListenerExceptionHandler exceptionHandler);
 }

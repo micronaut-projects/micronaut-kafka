@@ -12,8 +12,11 @@ import io.micronaut.core.propagation.PropagatedContextElement
 import io.micronaut.runtime.event.annotation.EventListener
 import jakarta.inject.Singleton
 import org.apache.kafka.clients.consumer.Consumer
+import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.ConsumerRecord
+import org.apache.kafka.clients.consumer.CooperativeStickyAssignor
 import org.apache.kafka.clients.consumer.MockConsumer
+import org.apache.kafka.clients.consumer.RangeAssignor
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.serialization.Deserializer
 import org.jspecify.annotations.Nullable
@@ -72,6 +75,65 @@ class ConsumerRegistrarSpec extends Specification {
 
         then:
         consumer.closed()
+    }
+
+    void "a full polling executor rejects registration without taking ownership"() {
+        given: 'one worker beyond the annotated listeners'
+        def limited = ApplicationContext.run([
+            'spec.name': 'ConsumerRegistrarSpec',
+            'kafka.enabled': true,
+            'kafka.health.enabled': false,
+            'micronaut.executors.consumer.type': 'fixed',
+            'micronaut.executors.consumer.n-threads': registry.consumerIds.size() + 1
+        ])
+        def registrations = limited.getBean(ConsumerRegistrar)
+        def consumers = limited.getBean(ConsumerRegistry)
+        def rejected = new MockConsumer<>("earliest")
+        def polled = new CountDownLatch(1)
+        consumer.schedulePollTask { polled.countDown() }
+        registrations.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+        assert polled.await(5, TimeUnit.SECONDS)
+
+        when:
+        registrations.register("shipping", rejected, "orders", OffsetStrategy.AUTO, {}, null)
+
+        then:
+        thrown(IllegalStateException)
+        !consumers.consumerIds.contains("shipping")
+        !rejected.closed()
+
+        when: 'the worker is released and the same ID is retried'
+        consumer.wakeup()
+        def replacement = new MockConsumer<>("earliest")
+        registrations.register("shipping", replacement, "orders", OffsetStrategy.AUTO, {}, null)
+
+        then:
+        consumers.getConsumer("shipping").is(replacement)
+        !rejected.closed()
+
+        cleanup:
+        limited.close()
+        rejected.close()
+    }
+
+    void "runtime listener exceptions reflect the first configured assignor (#cooperative)"() {
+        given:
+        enqueueRecords(1)
+        def errors = new LinkedBlockingQueue()
+        def config = [(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG): strategy]
+
+        when:
+        registrar.register("billing", consumer, config, "orders", OffsetStrategy.AUTO, {
+            throw new IllegalStateException("invalid order")
+        }, { errors.add(it) })
+
+        then:
+        errors.poll(5, TimeUnit.SECONDS)?.cooperativeStickyAssignmentStrategy == cooperative
+
+        where:
+        strategy                                  | cooperative
+        CooperativeStickyAssignor.name            | true
+        [RangeAssignor, CooperativeStickyAssignor] | false
     }
 
     void "polling does not inherit the context of the operation registering the consumer"() {

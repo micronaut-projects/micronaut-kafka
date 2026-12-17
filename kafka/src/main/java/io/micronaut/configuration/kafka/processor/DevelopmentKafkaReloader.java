@@ -233,6 +233,7 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
                 return event.getBean();
             }
             generation = registrarGeneration;
+            event.getBean().reserveIdsForReload(pendingRuntimeIds);
         }
         if (isReloadContextRunning()) {
             // Resolve the replacement on another thread, after the context publishes the new singleton.
@@ -265,7 +266,11 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
                 }
                 ids = Set.copyOf(pendingRuntimeIds);
             }
-            beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, ids));
+            try {
+                beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, ids));
+            } finally {
+                replacement.reserveIdsForReload(Set.of());
+            }
             synchronized (pendingRuntimeIds) {
                 // A replacement during delivery needs the same IDs, even if no owner registered in time.
                 if (generation == registrarGeneration) {

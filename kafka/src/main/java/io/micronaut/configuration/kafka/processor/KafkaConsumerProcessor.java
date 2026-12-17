@@ -111,6 +111,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -140,6 +141,7 @@ class KafkaConsumerProcessor
     private final AbstractKafkaConsumerConfiguration defaultConsumerConfiguration;
     private final Map<String, ConsumerState> consumers = new ConcurrentHashMap<>();
     private final Set<String> startingConsumerIds = ConcurrentHashMap.newKeySet();
+    private Set<String> reloadingConsumerIds = Set.of();
     private boolean stopping;
     private final Set<Class<?>> perClassConsumers = ConcurrentHashMap.newKeySet();
 
@@ -375,7 +377,8 @@ class KafkaConsumerProcessor
     }
 
     @Override
-    public <K, V> void register(String id, Consumer<K, V> consumer, String topic, OffsetStrategy offsetStrategy,
+    public <K, V> void register(String id, Consumer<K, V> consumer, Map<?, ?> configuration,
+                                String topic, OffsetStrategy offsetStrategy,
                                 java.util.function.Consumer<ConsumerRecord<K, V>> listener,
                                 @Nullable KafkaListenerExceptionHandler handler) {
         ArgumentUtils.requireNonNull("listener", listener);
@@ -393,12 +396,16 @@ class KafkaConsumerProcessor
                 .value(ErrorStrategyValue.RESUME_AT_NEXT_RECORD).build();
             var annotation = AnnotationValue.builder(KafkaListener.class).member("errorStrategy", errorStrategy).build();
             var info = new ConsumerInfo(id, consumer.groupMetadata().groupId(), offsetStrategy,
-                annotation, new Properties(), methods, topics,
+                annotation, configuration, methods, topics,
                 matchingInterceptors(definition, methods));
             startConsumer(info, topics, new ProgrammaticListener<>(listener, handler), consumer, false);
         } finally {
             startingConsumerIds.remove(id);
         }
+    }
+
+    synchronized void reserveIdsForReload(Set<String> ids) {
+        reloadingConsumerIds = Set.copyOf(ids);
     }
 
     synchronized Set<String> stopAcceptingRegistrationsForReload() {
@@ -816,15 +823,19 @@ class KafkaConsumerProcessor
 
     private synchronized String reserveListenerId(@Nullable String clientId, int consumerThreads) {
         ensureAcceptingRegistrations();
-        if (clientId != null && consumerThreads == 1 && tryReserveId(clientId)) {
+        if (clientId != null && consumerThreads == 1 && tryReserveListenerId(clientId)) {
             return clientId;
         }
         String prefix = clientId == null ? "kafka-consumer" : clientId;
         String generatedId;
         do {
             generatedId = prefix + '-' + ++clientIdSequence;
-        } while (!tryReserveId(generatedId));
+        } while (!tryReserveListenerId(generatedId));
         return generatedId;
+    }
+
+    private boolean tryReserveListenerId(String id) {
+        return !reloadingConsumerIds.contains(id) && tryReserveId(id);
     }
 
     private boolean tryReserveId(String id) {
@@ -845,7 +856,41 @@ class KafkaConsumerProcessor
         ConsumerState state = info.isBatch
             ? new ConsumerStateBatch(this, info, kafkaConsumer, consumerBean)
             : new ConsumerStateSingle(this, info, kafkaConsumer, consumerBean);
-        submitConsumer(info, state, deleteGroupOnShutdown);
+        if (consumerBean instanceof ProgrammaticListener<?, ?>) {
+            submitRuntimeConsumer(info, state);
+        } else {
+            submitConsumer(info, state, deleteGroupOnShutdown);
+        }
+    }
+
+    private void submitRuntimeConsumer(ConsumerInfo info, ConsumerState state) {
+        // A queued task can wait forever behind long-lived poll loops. Acquire a worker before
+        // transferring ownership and keep it off the consumer until shutdown can see the registration.
+        long callerId = Thread.currentThread().threadId();
+        var ready = new CompletableFuture<Boolean>();
+        var accepted = new CompletableFuture<Boolean>();
+        var task = PropagatedContext.empty().propagate(() -> executorService.submit(() -> {
+            if (Thread.currentThread().threadId() == callerId) {
+                // A saturated executor with CallerRunsPolicy cannot provide a polling worker.
+                ready.complete(false);
+            } else if (ready.complete(true) && accepted.join()) {
+                state.threadPollLoop();
+            }
+        }));
+        try {
+            if (!ready.completeOnTimeout(false, 1, TimeUnit.SECONDS).join()) {
+                throw new IllegalStateException("No polling worker available for Kafka consumer " + info.clientId);
+            }
+            synchronized (this) {
+                ensureAcceptingRegistrations();
+                consumers.put(info.clientId, state);
+                accepted.complete(true);
+            }
+        } catch (RuntimeException | Error e) {
+            accepted.complete(false);
+            task.cancel(false);
+            throw e;
+        }
     }
 
     // Publish and submit together so shutdown cannot miss a newly registered consumer.

@@ -6,6 +6,7 @@ import io.micronaut.context.ApplicationContext;
 import io.micronaut.testcontainers.kafka.Kafka;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.CooperativeStickyAssignor;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -42,12 +43,13 @@ class ProgrammaticConsumerTest {
         var config = Map.<String, Object>of(
             ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, servers,
             ConsumerConfig.GROUP_ID_CONFIG, groupId,
+            ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG, CooperativeStickyAssignor.class.getName(),
             ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
             ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false
         );
         var consumer = new KafkaConsumer<>(config, new StringDeserializer(), new StringDeserializer());
         try {
-            registrar.register(groupId + "-" + topic, consumer, topic,
+            registrar.register(groupId + "-" + topic, consumer, config, topic,
                 OffsetStrategy.SYNC_PER_RECORD, callback, null);
         } catch (RuntimeException e) {
             consumer.close();
