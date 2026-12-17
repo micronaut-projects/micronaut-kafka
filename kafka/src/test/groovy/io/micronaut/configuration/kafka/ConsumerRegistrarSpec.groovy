@@ -1,36 +1,54 @@
 package io.micronaut.configuration.kafka
 
 import io.micronaut.configuration.kafka.annotation.OffsetStrategy
+import io.micronaut.configuration.kafka.event.KafkaConsumerSubscribedEvent
 import io.micronaut.context.ApplicationContext
+import io.micronaut.context.annotation.Replaces
+import io.micronaut.context.annotation.Requires
+import io.micronaut.runtime.event.annotation.EventListener
+import jakarta.inject.Singleton
+import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.MockConsumer
 import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.serialization.Deserializer
+import org.jspecify.annotations.Nullable
 import spock.lang.AutoCleanup
 import spock.lang.Specification
 import spock.util.concurrent.PollingConditions
 
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class ConsumerRegistrarSpec extends Specification {
 
     @AutoCleanup
-    ApplicationContext context = ApplicationContext.run(['kafka.bootstrap.servers': 'localhost:9092'])
+    ApplicationContext context = ApplicationContext.run([
+        'spec.name': 'ConsumerRegistrarSpec',
+        'kafka.enabled': true,
+        'kafka.health.enabled': false
+    ])
     ConsumerRegistrar registrar = context.getBean(ConsumerRegistrar)
     ConsumerRegistry registry = context.getBean(ConsumerRegistry)
     MockConsumer<String, String> consumer = new MockConsumer<>("earliest")
     TopicPartition partition = new TopicPartition("orders", 0)
 
-    void setup() {
+    void enqueueRecords(int count) {
         consumer.schedulePollTask {
             consumer.rebalance([partition])
             consumer.updateBeginningOffsets([(partition): 0L])
-            consumer.addRecord(new ConsumerRecord<>("orders", 0, 0L, "key", "value"))
+            count.times { offset ->
+                consumer.addRecord(new ConsumerRecord<>("orders", 0, offset, "key", "value"))
+            }
         }
     }
 
     void "programmatic listeners use managed record delivery, commits and shutdown"() {
         given:
+        enqueueRecords(1)
         def records = new LinkedBlockingQueue()
 
         when:
@@ -51,27 +69,117 @@ class ConsumerRegistrarSpec extends Specification {
         consumer.closed()
     }
 
-    void "local handler receives callback failures and duplicate ids cannot replace consumers"() {
+    void "a failed callback reports the error and processes the rest of the same poll"() {
         given:
+        enqueueRecords(3)
+        consumer.schedulePollTask {
+            consumer.addRecord(new ConsumerRecord<>("orders", 0, 3L, "key", "value"))
+        }
         def errors = new LinkedBlockingQueue()
-        def duplicate = new MockConsumer<>("earliest")
+        def delivered = new CopyOnWriteArrayList<Long>()
 
         when:
-        registrar.register("billing", consumer, "orders", OffsetStrategy.DISABLED,
-            { throw new IllegalStateException("invalid order") }, { errors.add(it) })
+        registrar.register("billing", consumer, "orders", OffsetStrategy.SYNC_PER_RECORD, { record ->
+            if (record.offset() == 0L) {
+                throw new IllegalStateException("invalid order")
+            }
+            delivered.add(record.offset())
+        }, { errors.add(it) })
 
         then:
         errors.poll(5, TimeUnit.SECONDS)?.cause?.message == "invalid order"
+        new PollingConditions(timeout: 5).eventually {
+            assert consumer.committed([partition] as Set)[partition]?.offset() == 4L
+        }
+        delivered == [1L, 2L, 3L]
+        errors.empty
+    }
+
+    void "a competing registration cannot subscribe or publish an event for a reserved ID"() {
+        given:
+        def events = context.getBean(Subscriptions)
+        events.hold = consumer
+        def duplicate = new MockConsumer<>("earliest")
+        def first = CompletableFuture.runAsync {
+            registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+        }
+        assert events.subscribed.await(5, TimeUnit.SECONDS)
 
         when:
         registrar.register("billing", duplicate, "other", OffsetStrategy.AUTO, {}, null)
 
         then:
         thrown(IllegalArgumentException)
+        duplicate.subscription().empty
+        !events.sources.contains(duplicate)
+
+        when:
+        events.release.countDown()
+        first.get(5, TimeUnit.SECONDS)
+        registrar.register("billing", duplicate, "other", OffsetStrategy.AUTO, {}, null)
+
+        then:
+        thrown(IllegalArgumentException)
         registry.getConsumer("billing").is(consumer)
         duplicate.subscription().empty
+        !events.sources.contains(duplicate)
 
         cleanup:
+        events.release.countDown()
         duplicate.close()
+    }
+
+    void "a failed subscription releases the ID for another consumer"() {
+        given:
+        def broken = new MockConsumer<String, String>("earliest") {
+            @Override
+            void subscribe(Collection<String> topics) {
+                throw new IllegalStateException("subscription failed")
+            }
+        }
+
+        when:
+        registrar.register("billing", broken, "orders", OffsetStrategy.AUTO, {}, null)
+
+        then:
+        thrown(IllegalStateException)
+        !registry.consumerIds.contains("billing")
+
+        when:
+        registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+
+        then:
+        registry.getConsumer("billing").is(consumer)
+
+        cleanup:
+        broken.close()
+    }
+
+    @Singleton
+    @Requires(property = "spec.name", value = "ConsumerRegistrarSpec")
+    static class Subscriptions {
+        final List<Consumer> sources = new CopyOnWriteArrayList<>()
+        final CountDownLatch subscribed = new CountDownLatch(1)
+        final CountDownLatch release = new CountDownLatch(1)
+        Consumer hold
+
+        @EventListener
+        void onSubscription(KafkaConsumerSubscribedEvent event) {
+            sources.add(event.source)
+            if (event.source.is(hold)) {
+                subscribed.countDown()
+                assert release.await(10, TimeUnit.SECONDS)
+            }
+        }
+    }
+
+    @Singleton
+    @Replaces(DefaultConsumerFactory)
+    @Requires(property = "spec.name", value = "ConsumerRegistrarSpec")
+    static class MockConsumerFactory implements ConsumerFactory {
+        @Override
+        <K, V> Consumer<K, V> createConsumer(Properties config, @Nullable Deserializer<K> kd, @Nullable Deserializer<V> vd) {
+            return new MockConsumer<K, V>("earliest")
+        }
     }
 }

@@ -1,13 +1,16 @@
 package io.micronaut.configuration.kafka.processor.reload
 
+import io.micronaut.configuration.kafka.ConsumerRegistrar
 import io.micronaut.configuration.kafka.ConsumerRegistry
 import io.micronaut.configuration.kafka.KafkaConsumerFactory
 import io.micronaut.configuration.kafka.ProducerRegistry
 import io.micronaut.configuration.kafka.annotation.KafkaClient
 import io.micronaut.configuration.kafka.annotation.KafkaListener
 import io.micronaut.configuration.kafka.annotation.OffsetReset
+import io.micronaut.configuration.kafka.annotation.OffsetStrategy
 import io.micronaut.configuration.kafka.annotation.Topic
 import io.micronaut.configuration.kafka.config.AbstractKafkaConsumerConfiguration
+import io.micronaut.configuration.kafka.event.KafkaConsumerRegistrarReloadedEvent
 import io.micronaut.configuration.kafka.serde.SerdeRegistry
 import io.micronaut.context.ApplicationContext
 import io.micronaut.context.DefaultBeanContext
@@ -21,6 +24,7 @@ import io.micronaut.context.reload.ClassChangeEvent
 import io.micronaut.context.reload.ReloadStrategy
 import io.micronaut.inject.BeanDefinition
 import io.micronaut.inject.qualifiers.Qualifiers
+import io.micronaut.runtime.event.annotation.EventListener
 import jakarta.annotation.PreDestroy
 import jakarta.inject.Named
 import jakarta.inject.Singleton
@@ -61,6 +65,32 @@ class KafkaReloadSpec extends Specification {
         ReloadBatchListener.hold = null
         ReloadBatchListener.inFlight = false
         ReloadBatchListener.inFlightOnDestroy.clear()
+    }
+
+    void "runtime consumers can be rebuilt once after a #changed.simpleName change"() {
+        given:
+        ApplicationContext context = devContext(true, ['spec.runtime-consumer': true])
+        def owner = context.getBean(RuntimeConsumerOwner)
+        owner.register(context.getBean(ConsumerRegistrar))
+        def first = owner.current
+        conditions.eventually { assert first.polled }
+
+        when:
+        context.publishEvent(classChange([] as Set, [new ClassChange(changed.name, ClassChange.Kind.MODIFIED)], ReloadStrategy.RELOAD))
+
+        then:
+        closed(first)
+        owner.reloads == [['runtime'] as Set]
+        !owner.current.is(first)
+        context.getBean(ConsumerRegistry).getConsumer('runtime').is(owner.current)
+        consume(owner.current, 'runtime-topic', 'after reload')
+        conditions.eventually { assert owner.received == ['after reload'] }
+
+        cleanup:
+        context.close()
+
+        where:
+        changed << [ReloadListener, ReloadSerializer]
     }
 
     void "in development mode a non-blocking batch listener whose publisher has not terminated is recreated only once it has"() {
@@ -697,6 +727,28 @@ class KafkaReloadSpec extends Specification {
 
     private static ClassChangeEvent classChange(Set<ClassLoader> retired, List<ClassChange> changes, ReloadStrategy strategy) {
         return new ClassChangeEvent(KafkaReloadSpec, retired, KafkaReloadSpec.classLoader, changes, strategy)
+    }
+}
+
+@Singleton
+@Requires(property = 'spec.name', value = 'KafkaReloadSpec')
+@Requires(property = 'spec.runtime-consumer')
+class RuntimeConsumerOwner {
+    final List<Set<String>> reloads = []
+    final List<String> received = new CopyOnWriteArrayList<>()
+    PollingMockConsumer<String, String> current
+
+    void register(ConsumerRegistrar registrar) {
+        current = new PollingMockConsumer<>()
+        registrar.register('runtime', current, 'runtime-topic', OffsetStrategy.AUTO, { received.add(it.value()) }, null)
+    }
+
+    @EventListener
+    void onReload(KafkaConsumerRegistrarReloadedEvent event) {
+        reloads.add(event.consumerIds)
+        if (event.consumerIds.contains('runtime')) {
+            register(event.source)
+        }
     }
 }
 

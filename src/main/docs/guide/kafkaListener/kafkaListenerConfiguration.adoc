@@ -114,14 +114,21 @@ There is a special offset strategy `OffsetStrategy.SEND_TO_TRANSACTION` that can
 === Registering a consumer at runtime
 
 Inject api:configuration.kafka.ConsumerRegistrar[] to start a preconfigured Kafka consumer when the topic or group becomes known at runtime.
-The following helper sets the group and disables Kafka auto-commit so Micronaut can commit synchronously after each successful record.
+The following helper sets the group and disables Kafka auto-commit so Micronaut can commit synchronously after each record.
 
 snippet::io.micronaut.kafka.docs.consumer.config.ProgrammaticConsumerTest[tags=register, indent=0]
 
 The first argument to `register` is a unique ID for lookup, pause and resume through api:configuration.kafka.ConsumerRegistry[].
 The callback receives one Kafka `ConsumerRecord` at a time on the polling thread.
-Pass a api:configuration.kafka.exceptions.KafkaListenerExceptionHandler[] as the last argument to handle errors locally, or pass `null` to use the application handler.
+Pass api:configuration.kafka.exceptions.KafkaListenerExceptionHandler[] as the last argument to handle errors locally, or pass `null` to use the application handler.
+If the callback throws, Micronaut invokes the handler and continues with the next record in the same poll.
+The failed record is skipped without retry, so the committed offset can advance past it.
 
 Use a fresh consumer for each registration. After registration succeeds, Micronaut polls and closes the consumer at application shutdown.
+A duplicate ID is rejected before the new consumer subscribes, even when another registration is still starting.
 If registration fails, close the consumer yourself as shown above.
 Enable Kafka auto-commit only with `OffsetStrategy.AUTO`. Transactional forwarding with `SEND_TO_TRANSACTION` requires an annotated listener.
+
+In <<kafkaDevelopmentMode,development mode>>, a listener or serializer change can replace the registrar and close its consumers.
+To restore runtime registrations, listen for api:configuration.kafka.event.KafkaConsumerRegistrarReloadedEvent[] with an `@EventListener` method.
+For each ID in `event.getConsumerIds()` that your application component owns, create a fresh consumer and register it through `event.getSource()`.

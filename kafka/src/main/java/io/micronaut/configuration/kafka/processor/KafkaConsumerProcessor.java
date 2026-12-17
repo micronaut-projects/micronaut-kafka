@@ -24,6 +24,8 @@ import io.micronaut.configuration.kafka.ConsumerSeekAware;
 import io.micronaut.configuration.kafka.ProducerRegistry;
 import io.micronaut.configuration.kafka.TransactionalProducerRegistry;
 import io.micronaut.configuration.kafka.annotation.ConsumerCreationStrategy;
+import io.micronaut.configuration.kafka.annotation.ErrorStrategy;
+import io.micronaut.configuration.kafka.annotation.ErrorStrategyValue;
 import io.micronaut.configuration.kafka.annotation.KafkaKey;
 import io.micronaut.configuration.kafka.annotation.KafkaListener;
 import io.micronaut.configuration.kafka.annotation.OffsetReset;
@@ -137,6 +139,7 @@ class KafkaConsumerProcessor
     @SuppressWarnings("rawtypes")
     private final AbstractKafkaConsumerConfiguration defaultConsumerConfiguration;
     private final Map<String, ConsumerState> consumers = new ConcurrentHashMap<>();
+    private final Set<String> startingConsumerIds = ConcurrentHashMap.newKeySet();
     private boolean stopping;
     private final Set<Class<?>> perClassConsumers = ConcurrentHashMap.newKeySet();
 
@@ -380,17 +383,27 @@ class KafkaConsumerProcessor
         if (id.isBlank() || topic.isBlank()) {
             throw new IllegalArgumentException("Consumer ID and topic must be non-blank");
         }
-        if (consumers.containsKey(id)) {
-            throw new IllegalArgumentException("Consumer already registered: " + id);
-        }
         var definition = beanContext.getBeanDefinition(ProgrammaticListener.class);
         var method = definition.getRequiredMethod("receive", ConsumerRecord.class);
         List<ExecutableMethod<?, ?>> methods = List.of(method);
         var topics = List.of(AnnotationValue.builder(Topic.class).value(topic).build());
+        var errorStrategy = AnnotationValue.builder(ErrorStrategy.class)
+            .value(ErrorStrategyValue.RESUME_AT_NEXT_RECORD).build();
+        var annotation = AnnotationValue.builder(KafkaListener.class).member("errorStrategy", errorStrategy).build();
         var info = new ConsumerInfo(id, consumer.groupMetadata().groupId(), offsetStrategy,
-            AnnotationValue.builder(KafkaListener.class).build(), new Properties(), methods, topics,
+            annotation, new Properties(), methods, topics,
             matchingInterceptors(definition, methods));
         startConsumer(info, topics, new ProgrammaticListener<>(listener, handler), consumer, false);
+    }
+
+    Set<String> programmaticConsumerIds() {
+        Set<String> ids = new LinkedHashSet<>();
+        consumers.forEach((id, state) -> {
+            if (state.consumerBean instanceof ProgrammaticListener<?, ?>) {
+                ids.add(id);
+            }
+        });
+        return ids;
     }
 
     private synchronized List<ConsumerState> beginShutdown() {
@@ -785,30 +798,43 @@ class KafkaConsumerProcessor
 
     private void startConsumer(ConsumerInfo info, List<AnnotationValue<Topic>> topics, Object consumerBean,
                                Consumer<?, ?> kafkaConsumer, boolean deleteGroupOnShutdown) {
-        setupConsumerSubscription(info.method, topics, info, consumerBean, kafkaConsumer);
-        kafkaConsumerSubscribedEventPublisher.publishEvent(new KafkaConsumerSubscribedEvent(kafkaConsumer));
-        ConsumerState state = info.isBatch ?
-            new ConsumerStateBatch(this, info, kafkaConsumer, consumerBean) :
-            new ConsumerStateSingle(this, info, kafkaConsumer, consumerBean);
-        // Publish and submit together so shutdown cannot miss a newly registered consumer.
         synchronized (this) {
             if (stopping) {
                 throw new IllegalStateException("Kafka consumers are shutting down");
             }
-            if (consumers.putIfAbsent(info.clientId, state) != null) {
+            if (consumers.containsKey(info.clientId) || !startingConsumerIds.add(info.clientId)) {
                 throw new IllegalArgumentException("Consumer already registered: " + info.clientId);
             }
-            try {
-                if (deleteGroupOnShutdown) {
-                    KafkaConsumerGroupManager manager = kafkaConsumerGroupManager.get();
-                    manager.registerConsumerForGroupDeletion(info.clientId, state);
-                    manager.registerConsumerGroupIdForDeletion(info.groupId);
-                }
-                executorService.submit(state::threadPollLoop);
-            } catch (RuntimeException e) {
-                consumers.remove(info.clientId, state);
-                throw e;
+        }
+        // Do not hold the processor lock while invoking Kafka or application event listeners.
+        try {
+            setupConsumerSubscription(info.method, topics, info, consumerBean, kafkaConsumer);
+            kafkaConsumerSubscribedEventPublisher.publishEvent(new KafkaConsumerSubscribedEvent(kafkaConsumer));
+            ConsumerState state = info.isBatch ?
+                new ConsumerStateBatch(this, info, kafkaConsumer, consumerBean) :
+                new ConsumerStateSingle(this, info, kafkaConsumer, consumerBean);
+            submitConsumer(info, state, deleteGroupOnShutdown);
+        } finally {
+            startingConsumerIds.remove(info.clientId);
+        }
+    }
+
+    // Publish and submit together so shutdown cannot miss a newly registered consumer.
+    private synchronized void submitConsumer(ConsumerInfo info, ConsumerState state, boolean deleteGroupOnShutdown) {
+        if (stopping) {
+            throw new IllegalStateException("Kafka consumers are shutting down");
+        }
+        consumers.put(info.clientId, state);
+        try {
+            if (deleteGroupOnShutdown) {
+                KafkaConsumerGroupManager manager = kafkaConsumerGroupManager.get();
+                manager.registerConsumerForGroupDeletion(info.clientId, state);
+                manager.registerConsumerGroupIdForDeletion(info.groupId);
             }
+            executorService.submit(state::threadPollLoop);
+        } catch (RuntimeException e) {
+            consumers.remove(info.clientId, state);
+            throw e;
         }
     }
 

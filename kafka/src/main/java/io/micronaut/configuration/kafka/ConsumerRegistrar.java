@@ -16,6 +16,7 @@
 package io.micronaut.configuration.kafka;
 
 import io.micronaut.configuration.kafka.annotation.OffsetStrategy;
+import io.micronaut.configuration.kafka.event.KafkaConsumerRegistrarReloadedEvent;
 import io.micronaut.configuration.kafka.exceptions.KafkaListenerExceptionHandler;
 import io.micronaut.core.annotation.Experimental;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -36,8 +37,12 @@ public interface ConsumerRegistrar {
     /**
      * Subscribes a fresh consumer to one topic and starts polling. Configure the group ID
      * on the consumer and enable Kafka auto-commit only for {@link OffsetStrategy#AUTO}.
-     * On success the framework owns the consumer and closes it at shutdown. On failure
-     * the caller remains responsible for closing it.
+     * If the callback throws, the exception handler is invoked and processing continues
+     * with the next record in the poll. The failed record is not retried.
+     * <p>On success the framework owns the consumer and closes it at shutdown. If registration
+     * fails, the caller remains responsible for closing it. Listen for
+     * {@link KafkaConsumerRegistrarReloadedEvent} to register a fresh consumer after
+     * a development reload replaces the registrar.</p>
      *
      * @param id Unique identifier in {@link ConsumerRegistry}
      * @param consumer Consumer with a configured group, not already in use
@@ -47,6 +52,8 @@ public interface ConsumerRegistrar {
      * @param exceptionHandler Local exception handler, or null for the application handler
      * @param <K> Key type
      * @param <V> Value type
+     * @throws IllegalArgumentException If the ID is in use or the ID or topic is blank
+     * @throws IllegalStateException If the registrar is shutting down
      * @since 6.4.0
      */
     <K, V> void register(String id, org.apache.kafka.clients.consumer.Consumer<K, V> consumer,

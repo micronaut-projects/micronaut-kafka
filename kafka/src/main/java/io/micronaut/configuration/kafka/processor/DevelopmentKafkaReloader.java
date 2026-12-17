@@ -22,6 +22,7 @@ import io.micronaut.configuration.kafka.config.AbstractKafkaConfiguration;
 import io.micronaut.configuration.kafka.annotation.KafkaClient;
 import io.micronaut.configuration.kafka.annotation.KafkaListener;
 import io.micronaut.configuration.kafka.annotation.Topic;
+import io.micronaut.configuration.kafka.event.KafkaConsumerRegistrarReloadedEvent;
 import io.micronaut.configuration.kafka.serde.CompositeSerdeRegistry;
 import io.micronaut.configuration.kafka.serde.SerdeRegistry;
 import io.micronaut.context.ApplicationContext;
@@ -512,10 +513,24 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
             if (context.isRecreateSupported() && !consumersStopped(typeCaches, listeners, serdes, reason)) {
                 return;
             }
+            // Keep only IDs across the reload. The old consumers are closed and their callbacks
+            // and deserializers may belong to a retired classloader.
+            Set<String> runtimeIds = new LinkedHashSet<>();
+            for (Object bean : beans) {
+                if (bean instanceof KafkaConsumerProcessor processor) {
+                    runtimeIds.addAll(processor.programmaticConsumerIds());
+                }
+            }
             for (Object bean : beans) {
                 // false for a bean destroyed with one recreated before it, and for all of them in a context that does
                 // not track bean dependencies: they are kept, and the consumers keep running until a restart
                 context.recreate(bean);
+            }
+            if (!runtimeIds.isEmpty()) {
+                KafkaConsumerProcessor replacement = beanContext.getBean(KafkaConsumerProcessor.class);
+                if (!beans.contains(replacement)) {
+                    beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, runtimeIds));
+                }
             }
         } catch (RuntimeException | LinkageError e) {
             LOG.error("The Kafka consumers could not be restarted after the change ({}): the consumers not started again stay stopped until the application restarts. {}",
