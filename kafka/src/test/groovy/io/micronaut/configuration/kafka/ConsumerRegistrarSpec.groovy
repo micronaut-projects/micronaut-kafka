@@ -1,6 +1,8 @@
 package io.micronaut.configuration.kafka
 
+import io.micronaut.configuration.kafka.annotation.KafkaListener
 import io.micronaut.configuration.kafka.annotation.OffsetStrategy
+import io.micronaut.configuration.kafka.annotation.Topic
 import io.micronaut.configuration.kafka.event.KafkaConsumerSubscribedEvent
 import io.micronaut.context.ApplicationContext
 import io.micronaut.context.annotation.Replaces
@@ -20,6 +22,7 @@ import spock.util.concurrent.PollingConditions
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
@@ -77,9 +80,11 @@ class ConsumerRegistrarSpec extends Specification {
         }
         def errors = new LinkedBlockingQueue()
         def delivered = new CopyOnWriteArrayList<Long>()
+        def committedBeforeDelivery = new CopyOnWriteArrayList<Long>()
 
         when:
         registrar.register("billing", consumer, "orders", OffsetStrategy.SYNC_PER_RECORD, { record ->
+            committedBeforeDelivery.add(consumer.committed([partition] as Set)[partition]?.offset() ?: 0L)
             if (record.offset() == 0L) {
                 throw new IllegalStateException("invalid order")
             }
@@ -92,6 +97,7 @@ class ConsumerRegistrarSpec extends Specification {
             assert consumer.committed([partition] as Set)[partition]?.offset() == 4L
         }
         delivered == [1L, 2L, 3L]
+        committedBeforeDelivery == [0L, 1L, 2L, 3L]
         errors.empty
     }
 
@@ -155,6 +161,92 @@ class ConsumerRegistrarSpec extends Specification {
         broken.close()
     }
 
+    void "an annotated listener skips a generated ID claimed by a runtime registration that is #state"() {
+        given:
+        def events = context.getBean(Subscriptions)
+        int nextSequence = registry.consumerIds
+            .findAll { it.startsWith("kafka-consumer-") }
+            .collect { it.tokenize('-').last().toInteger() }
+            .max() + 1
+        String claimedId = "kafka-consumer-${nextSequence}"
+        if (state == 'starting') {
+            events.hold = consumer
+        }
+        def registration = CompletableFuture.runAsync {
+            registrar.register(claimedId, consumer, "orders", OffsetStrategy.AUTO, {}, null)
+        }
+        if (state == 'starting') {
+            assert events.subscribed.await(5, TimeUnit.SECONDS)
+        } else {
+            registration.get(5, TimeUnit.SECONDS)
+        }
+
+        when:
+        startAnnotatedListener()
+        events.release.countDown()
+        registration.get(5, TimeUnit.SECONDS)
+
+        then:
+        registry.getConsumer(claimedId).is(consumer)
+        registry.getConsumerSubscription("kafka-consumer-${nextSequence + 1}") == ["annotated"] as Set
+
+        cleanup:
+        events.release.countDown()
+
+        where:
+        state << ['starting', 'registered']
+    }
+
+    void "shutdown during startup closes only framework-owned consumers (annotated: #annotated)"() {
+        given:
+        def events = context.getBean(Subscriptions)
+        events.hold = consumer
+        if (annotated) {
+            context.getBean(MockConsumerFactory).next = consumer
+        }
+        def startup = CompletableFuture.runAsync {
+            if (annotated) {
+                startAnnotatedListener()
+            } else {
+                registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+            }
+        }
+        assert events.subscribed.await(5, TimeUnit.SECONDS)
+
+        when:
+        registrar.shutdownGracefully().get(5, TimeUnit.SECONDS)
+        events.release.countDown()
+        startup.get(5, TimeUnit.SECONDS)
+
+        then:
+        def failure = thrown(ExecutionException)
+        failure.cause instanceof IllegalStateException
+        failure.cause.message == "Kafka consumers are shutting down"
+        consumer.closed() == annotated
+
+        cleanup:
+        events.release.countDown()
+        if (!annotated) {
+            consumer.close()
+        }
+
+        where:
+        annotated << [true, false]
+    }
+
+    private void startAnnotatedListener() {
+        def definition = context.getBeanDefinition(AnnotatedListener)
+        registrar.process(definition, definition.getRequiredMethod("receive", String))
+    }
+
+    @KafkaListener
+    @Requires(property = "spec.name", value = "ConsumerRegistrarSpec")
+    static class AnnotatedListener {
+        @Topic("annotated")
+        void receive(String value) {
+        }
+    }
+
     @Singleton
     @Requires(property = "spec.name", value = "ConsumerRegistrarSpec")
     static class Subscriptions {
@@ -177,9 +269,13 @@ class ConsumerRegistrarSpec extends Specification {
     @Replaces(DefaultConsumerFactory)
     @Requires(property = "spec.name", value = "ConsumerRegistrarSpec")
     static class MockConsumerFactory implements ConsumerFactory {
+        MockConsumer<?, ?> next
+
         @Override
         <K, V> Consumer<K, V> createConsumer(Properties config, @Nullable Deserializer<K> kd, @Nullable Deserializer<V> vd) {
-            return new MockConsumer<K, V>("earliest")
+            def replacement = next
+            next = null
+            return replacement ?: new MockConsumer<K, V>("earliest")
         }
     }
 }

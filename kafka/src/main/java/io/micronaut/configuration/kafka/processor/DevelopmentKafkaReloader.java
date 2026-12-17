@@ -28,10 +28,15 @@ import io.micronaut.configuration.kafka.serde.SerdeRegistry;
 import io.micronaut.context.ApplicationContext;
 import io.micronaut.context.BeanContext;
 import io.micronaut.context.BeanRegistration;
+import io.micronaut.context.DefaultBeanContext;
 import io.micronaut.context.Qualifier;
 import io.micronaut.context.WatchableBeanContext;
 import io.micronaut.context.annotation.Context;
 import io.micronaut.context.env.DevelopmentActive;
+import io.micronaut.context.event.BeanCreatedEvent;
+import io.micronaut.context.event.BeanCreatedEventListener;
+import io.micronaut.context.event.BeanPreDestroyEvent;
+import io.micronaut.context.event.BeanPreDestroyEventListener;
 import io.micronaut.context.reload.BeanRetentionPolicy;
 import io.micronaut.context.reload.ClassChange;
 import io.micronaut.context.reload.ClassChangeEvent;
@@ -45,6 +50,8 @@ import io.micronaut.core.order.Ordered;
 import io.micronaut.inject.BeanDefinition;
 import io.micronaut.inject.BeanType;
 import io.micronaut.inject.ExecutableMethod;
+import io.micronaut.inject.qualifiers.Qualifiers;
+import io.micronaut.scheduling.TaskExecutors;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.Serde;
@@ -64,6 +71,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
@@ -128,7 +136,8 @@ import java.util.stream.Stream;
 @Internal
 @Context
 @DevelopmentActive
-final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
+final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
+    BeanPreDestroyEventListener<KafkaConsumerProcessor>, BeanCreatedEventListener<KafkaConsumerProcessor> {
 
     private static final Logger LOG = LoggerFactory.getLogger(DevelopmentKafkaReloader.class);
 
@@ -177,6 +186,8 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
     Duration consumersStopTimeout = Duration.ofSeconds(30);
 
     private final BeanContext beanContext;
+    // Only IDs survive a reload. Consumers and callbacks may reference the previous classloader.
+    private final Set<String> pendingRuntimeIds = new LinkedHashSet<>();
 
     /**
      * The restart that waits for the consumers to stop, guarded by this reloader.
@@ -194,6 +205,60 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
             watchable.definitions().qualifier(SERDES).watch(new SerdeDefinitionsWatcher());
             watchable.classChanges().watch(new ClassWatcher());
         }
+    }
+
+    @Override
+    public KafkaConsumerProcessor onPreDestroy(BeanPreDestroyEvent<KafkaConsumerProcessor> event) {
+        KafkaConsumerProcessor processor = event.getBean();
+        if (isReloadContextRunning()) {
+            Set<String> ids = processor.stopAcceptingRegistrationsForReload();
+            synchronized (pendingRuntimeIds) {
+                pendingRuntimeIds.addAll(ids);
+            }
+        }
+        return processor;
+    }
+
+    @Override
+    public KafkaConsumerProcessor onCreated(BeanCreatedEvent<KafkaConsumerProcessor> event) {
+        boolean restoreRegistrations;
+        synchronized (pendingRuntimeIds) {
+            restoreRegistrations = !pendingRuntimeIds.isEmpty();
+        }
+        if (restoreRegistrations && isReloadContextRunning()) {
+            // Resolve the replacement on another thread, after the context publishes the new singleton.
+            beanContext.getBean(ExecutorService.class, Qualifiers.byName(TaskExecutors.SCHEDULED))
+                .execute(this::publishRegistrarReload);
+        }
+        return event.getBean();
+    }
+
+    private void publishRegistrarReload() {
+        if (!isReloadContextRunning()) {
+            return;
+        }
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(beanContext.getClassLoader());
+        try {
+            KafkaConsumerProcessor replacement = beanContext.getBean(KafkaConsumerProcessor.class);
+            Set<String> ids;
+            synchronized (pendingRuntimeIds) {
+                ids = Set.copyOf(pendingRuntimeIds);
+                pendingRuntimeIds.clear();
+            }
+            if (!ids.isEmpty()) {
+                beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, ids));
+            }
+        } catch (RuntimeException | LinkageError e) {
+            LOG.error("Could not notify runtime Kafka consumer owners after a reload", e);
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
+    private boolean isReloadContextRunning() {
+        return beanContext instanceof DefaultBeanContext context && context.isRunning() && !context.isStoppingOrStopped();
     }
 
     /**
@@ -513,24 +578,10 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy {
             if (context.isRecreateSupported() && !consumersStopped(typeCaches, listeners, serdes, reason)) {
                 return;
             }
-            // Keep only IDs across the reload. The old consumers are closed and their callbacks
-            // and deserializers may belong to a retired classloader.
-            Set<String> runtimeIds = new LinkedHashSet<>();
-            for (Object bean : beans) {
-                if (bean instanceof KafkaConsumerProcessor processor) {
-                    runtimeIds.addAll(processor.programmaticConsumerIds());
-                }
-            }
             for (Object bean : beans) {
                 // false for a bean destroyed with one recreated before it, and for all of them in a context that does
                 // not track bean dependencies: they are kept, and the consumers keep running until a restart
                 context.recreate(bean);
-            }
-            if (!runtimeIds.isEmpty()) {
-                KafkaConsumerProcessor replacement = beanContext.getBean(KafkaConsumerProcessor.class);
-                if (!beans.contains(replacement)) {
-                    beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, runtimeIds));
-                }
             }
         } catch (RuntimeException | LinkageError e) {
             LOG.error("The Kafka consumers could not be restarted after the change ({}): the consumers not started again stay stopped until the application restarts. {}",

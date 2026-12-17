@@ -80,7 +80,7 @@ class KafkaReloadSpec extends Specification {
 
         then:
         closed(first)
-        owner.reloads == [['runtime'] as Set]
+        conditions.eventually { assert owner.reloads == [['runtime'] as Set] }
         !owner.current.is(first)
         context.getBean(ConsumerRegistry).getConsumer('runtime').is(owner.current)
         consume(owner.current, 'runtime-topic', 'after reload')
@@ -595,10 +595,14 @@ class KafkaReloadSpec extends Specification {
 
     void "in development mode the context starts the consumers again on a new processor when another module recreates a bean the processor received, without the reloader"() {
         given:
-        ApplicationContext context = devContext(true)
+        ApplicationContext context = devContext(true, ['spec.runtime-consumer': true])
         ConsumerRegistry registry = context.getBean(ConsumerRegistry)
         ReloadListener listener = context.getBean(ReloadListener)
         MockConsumer<?, ?> first = polling()
+        def owner = context.getBean(RuntimeConsumerOwner)
+        owner.register(context.getBean(ConsumerRegistrar))
+        def firstRuntime = owner.current
+        conditions.eventually { assert firstRuntime.polled }
 
         when: 'a module recreates the serde registry for a change of its own, which destroys the processor'
         context.recreate(context.getBean(SerdeRegistry))
@@ -614,12 +618,25 @@ class KafkaReloadSpec extends Specification {
         consume(second, 'two')
         conditions.eventually { assert listener.received == ['two'] }
 
+        and: 'the runtime consumer owner receives one event and resumes delivery'
+        closed(firstRuntime)
+        conditions.eventually { assert owner.reloads == [['runtime'] as Set] }
+        def secondRuntime = owner.current
+        context.getBean(ConsumerRegistry).getConsumer('runtime').is(secondRuntime)
+        consume(secondRuntime, 'runtime-topic', 'after serde recreation')
+        conditions.eventually { assert owner.received == ['after serde recreation'] }
+
         when: 'the processor itself is recreated'
         context.recreate(context.getBean(ConsumerRegistry))
 
         then: 'exactly one consumer polls on the new processor'
         closed(second)
         polling() != second
+        closed(secondRuntime)
+        conditions.eventually { assert owner.reloads == [['runtime'] as Set, ['runtime'] as Set] }
+        context.getBean(ConsumerRegistry).getConsumer('runtime').is(owner.current)
+        consume(owner.current, 'runtime-topic', 'after processor recreation')
+        conditions.eventually { assert owner.received == ['after serde recreation', 'after processor recreation'] }
 
         cleanup:
         context.close()
@@ -734,7 +751,7 @@ class KafkaReloadSpec extends Specification {
 @Requires(property = 'spec.name', value = 'KafkaReloadSpec')
 @Requires(property = 'spec.runtime-consumer')
 class RuntimeConsumerOwner {
-    final List<Set<String>> reloads = []
+    final List<Set<String>> reloads = new CopyOnWriteArrayList<>()
     final List<String> received = new CopyOnWriteArrayList<>()
     PollingMockConsumer<String, String> current
 
@@ -745,10 +762,10 @@ class RuntimeConsumerOwner {
 
     @EventListener
     void onReload(KafkaConsumerRegistrarReloadedEvent event) {
-        reloads.add(event.consumerIds)
         if (event.consumerIds.contains('runtime')) {
             register(event.source)
         }
+        reloads.add(event.consumerIds)
     }
 }
 
