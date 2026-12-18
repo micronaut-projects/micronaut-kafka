@@ -33,6 +33,7 @@ import io.micronaut.context.Qualifier;
 import io.micronaut.context.WatchableBeanContext;
 import io.micronaut.context.annotation.Context;
 import io.micronaut.context.env.DevelopmentActive;
+import io.micronaut.context.event.ApplicationEventListener;
 import io.micronaut.context.event.BeanCreatedEvent;
 import io.micronaut.context.event.BeanCreatedEventListener;
 import io.micronaut.context.event.BeanPreDestroyEvent;
@@ -46,6 +47,7 @@ import io.micronaut.context.watch.BeanDefinitionWatcher;
 import io.micronaut.context.watch.ClassChangeWatcher;
 import io.micronaut.core.annotation.AnnotationMetadata;
 import io.micronaut.core.annotation.Internal;
+import io.micronaut.core.order.OrderUtil;
 import io.micronaut.core.order.Ordered;
 import io.micronaut.inject.BeanDefinition;
 import io.micronaut.inject.BeanType;
@@ -56,6 +58,7 @@ import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.Serde;
 import org.apache.kafka.common.serialization.Serializer;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -189,6 +192,7 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
     // Only IDs survive a reload. Consumers and callbacks may reference the previous classloader.
     private final Set<String> pendingRuntimeIds = new LinkedHashSet<>();
     // Guarded by pendingRuntimeIds. Deliver events in order without blocking bean recreation on an owner.
+    private @Nullable KafkaConsumerProcessor currentRegistrar;
     private long registrarGeneration;
     private CompletableFuture<Void> registrarNotifications = CompletableFuture.completedFuture(null);
 
@@ -213,22 +217,32 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
     @Override
     public KafkaConsumerProcessor onPreDestroy(BeanPreDestroyEvent<KafkaConsumerProcessor> event) {
         KafkaConsumerProcessor processor = event.getBean();
-        if (isReloadContextRunning()) {
-            synchronized (pendingRuntimeIds) {
-                registrarGeneration++;
-            }
-            Set<String> ids = processor.stopAcceptingRegistrationsForReload();
-            synchronized (pendingRuntimeIds) {
-                pendingRuntimeIds.addAll(ids);
+        synchronized (pendingRuntimeIds) {
+            if (currentRegistrar == processor) {
+                if (isReloadContextRunning()) {
+                    captureRuntimeIds(processor);
+                }
+                currentRegistrar = null;
             }
         }
         return processor;
+    }
+
+    private void captureRuntimeIds(KafkaConsumerProcessor processor) {
+        registrarGeneration++;
+        pendingRuntimeIds.addAll(processor.stopAcceptingRegistrationsForReload());
     }
 
     @Override
     public KafkaConsumerProcessor onCreated(BeanCreatedEvent<KafkaConsumerProcessor> event) {
         long generation;
         synchronized (pendingRuntimeIds) {
+            // The context evicts a singleton before pre-destroy callbacks. A lookup can create
+            // its successor first, in which case this callback owns the handoff instead.
+            if (currentRegistrar != null && currentRegistrar != event.getBean()) {
+                captureRuntimeIds(currentRegistrar);
+            }
+            currentRegistrar = event.getBean();
             if (pendingRuntimeIds.isEmpty()) {
                 return event.getBean();
             }
@@ -267,19 +281,35 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
                 ids = Set.copyOf(pendingRuntimeIds);
             }
             try {
-                beanContext.publishEvent(new KafkaConsumerRegistrarReloadedEvent(replacement, ids));
+                notifyRegistrarOwners(new KafkaConsumerRegistrarReloadedEvent(replacement, ids));
             } finally {
                 replacement.reserveIdsForReload(Set.of());
-            }
-            synchronized (pendingRuntimeIds) {
-                // A replacement during delivery needs the same IDs, even if no owner registered in time.
-                if (generation == registrarGeneration) {
-                    pendingRuntimeIds.clear();
+                synchronized (pendingRuntimeIds) {
+                    // A replacement during delivery needs the same IDs, even if no owner registered in time.
+                    if (generation == registrarGeneration) {
+                        pendingRuntimeIds.clear();
+                    }
                 }
             }
         } finally {
             thread.setContextClassLoader(previous);
         }
+    }
+
+    private void notifyRegistrarOwners(KafkaConsumerRegistrarReloadedEvent event) {
+        // Use the application event publisher's selection and order, isolating each owner's failure.
+        beanContext.getBeansOfType(ApplicationEventListener.class, Qualifiers.byTypeArguments(KafkaConsumerRegistrarReloadedEvent.class))
+            .stream()
+            .sorted(OrderUtil.COMPARATOR_ZERO)
+            .forEach(listener -> {
+                try {
+                    if (listener.supports(event)) {
+                        listener.onApplicationEvent(event);
+                    }
+                } catch (Exception | LinkageError e) {
+                    LOG.error("Could not restore runtime Kafka consumers for listener {}", listener.getClass().getName(), e);
+                }
+            });
     }
 
     private boolean isReloadContextRunning() {

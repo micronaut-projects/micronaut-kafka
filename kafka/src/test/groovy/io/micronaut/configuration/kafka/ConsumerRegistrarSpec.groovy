@@ -9,7 +9,10 @@ import io.micronaut.context.annotation.Replaces
 import io.micronaut.context.annotation.Requires
 import io.micronaut.core.propagation.PropagatedContext
 import io.micronaut.core.propagation.PropagatedContextElement
+import io.micronaut.inject.qualifiers.Qualifiers
 import io.micronaut.runtime.event.annotation.EventListener
+import io.micronaut.scheduling.TaskExecutors
+import io.micronaut.scheduling.instrument.InstrumentedExecutorService
 import jakarta.inject.Singleton
 import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.consumer.ConsumerConfig
@@ -28,7 +31,11 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 class ConsumerRegistrarSpec extends Specification {
@@ -77,17 +84,22 @@ class ConsumerRegistrarSpec extends Specification {
         consumer.closed()
     }
 
-    void "a full polling executor rejects registration without taking ownership"() {
+    void "a full #type polling executor rejects retries without taking ownership or filling its queue"() {
         given: 'one worker beyond the annotated listeners'
         def limited = ApplicationContext.run([
             'spec.name': 'ConsumerRegistrarSpec',
             'kafka.enabled': true,
             'kafka.health.enabled': false,
-            'micronaut.executors.consumer.type': 'fixed',
-            'micronaut.executors.consumer.n-threads': registry.consumerIds.size() + 1
+            'micronaut.executors.consumer.type': type,
+            'micronaut.executors.consumer.n-threads': registry.consumerIds.size() + 1,
+            'micronaut.executors.consumer.core-pool-size': registry.consumerIds.size() + 1
         ])
         def registrations = limited.getBean(ConsumerRegistrar)
         def consumers = limited.getBean(ConsumerRegistry)
+        def pool = limited.getBean(ExecutorService, Qualifiers.byName(TaskExecutors.MESSAGE_CONSUMER))
+        while (pool instanceof InstrumentedExecutorService) {
+            pool = pool.target
+        }
         def rejected = new MockConsumer<>("earliest")
         def polled = new CountDownLatch(1)
         consumer.schedulePollTask { polled.countDown() }
@@ -100,6 +112,15 @@ class ConsumerRegistrarSpec extends Specification {
         then:
         thrown(IllegalStateException)
         !consumers.consumerIds.contains("shipping")
+        !rejected.closed()
+        pool.queue.empty
+
+        when: 'the original worker is still occupied'
+        registrations.register("shipping", rejected, "orders", OffsetStrategy.AUTO, {}, null)
+
+        then:
+        thrown(IllegalStateException)
+        pool.queue.empty
         !rejected.closed()
 
         when: 'the worker is released and the same ID is retried'
@@ -114,6 +135,78 @@ class ConsumerRegistrarSpec extends Specification {
         cleanup:
         limited.close()
         rejected.close()
+
+        where:
+        type << ['fixed', 'scheduled']
+    }
+
+    void "an executor rejecting submission leaves the runtime consumer with its caller"() {
+        given:
+        def executor = context.getBean(ExecutorService, Qualifiers.byName(TaskExecutors.MESSAGE_CONSUMER))
+        executor.shutdown()
+
+        when:
+        registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+
+        then:
+        def failure = thrown(IllegalStateException)
+        failure.cause instanceof RejectedExecutionException
+        !registry.consumerIds.contains("billing")
+        !consumer.closed()
+
+        cleanup:
+        consumer.close()
+    }
+
+    void "a saturated executor using #policy rejects startup and preserves ownership (annotated: #annotated)"() {
+        given:
+        int threads = registry.consumerIds.size()
+        def pool = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS,
+            new SynchronousQueue<Runnable>(), policy)
+        def limited = ApplicationContext.builder().properties([
+            'spec.name': 'ConsumerRegistrarSpec',
+            'kafka.enabled': true,
+            'kafka.health.enabled': false
+        ]).build()
+        limited.registerSingleton(ExecutorService, pool, Qualifiers.byName(TaskExecutors.MESSAGE_CONSUMER), false)
+        limited.start()
+        def processor = limited.getBean(ConsumerRegistrar)
+
+        when:
+        def startup = CompletableFuture.runAsync {
+            if (annotated) {
+                limited.getBean(MockConsumerFactory).next = consumer
+                def definition = limited.getBeanDefinition(AnnotatedListener)
+                processor.process(definition, definition.getRequiredMethod("receive", String))
+            } else {
+                processor.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+            }
+        }
+        startup.get(5, TimeUnit.SECONDS)
+
+        then:
+        def failure = thrown(ExecutionException)
+        failure.cause instanceof IllegalStateException
+        (failure.cause.cause instanceof RejectedExecutionException) == (policy instanceof ThreadPoolExecutor.AbortPolicy)
+        consumer.closed() == annotated
+        processor.consumerIds.size() == threads
+        processor.shutdownGracefully().get(5, TimeUnit.SECONDS) == null
+
+        cleanup:
+        if (!consumer.closed()) {
+            consumer.wakeup()
+        }
+        limited.close()
+        pool.shutdownNow()
+        if (!annotated) {
+            consumer.close()
+        }
+
+        where:
+        annotated | policy
+        true      | new ThreadPoolExecutor.CallerRunsPolicy()
+        false     | new ThreadPoolExecutor.CallerRunsPolicy()
+        false     | new ThreadPoolExecutor.AbortPolicy()
     }
 
     void "runtime listener exceptions reflect the first configured assignor (#cooperative)"() {

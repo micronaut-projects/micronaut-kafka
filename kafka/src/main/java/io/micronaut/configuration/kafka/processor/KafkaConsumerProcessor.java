@@ -73,6 +73,7 @@ import io.micronaut.runtime.graceful.GracefulShutdownCapable;
 import io.micronaut.scheduling.ScheduledExecutorTaskScheduler;
 import io.micronaut.scheduling.TaskExecutors;
 import io.micronaut.scheduling.TaskScheduler;
+import io.micronaut.scheduling.instrument.InstrumentedExecutorService;
 import jakarta.annotation.PreDestroy;
 import jakarta.inject.Named;
 import jakarta.inject.Singleton;
@@ -111,6 +112,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -856,58 +860,66 @@ class KafkaConsumerProcessor
         ConsumerState state = info.isBatch
             ? new ConsumerStateBatch(this, info, kafkaConsumer, consumerBean)
             : new ConsumerStateSingle(this, info, kafkaConsumer, consumerBean);
-        if (consumerBean instanceof ProgrammaticListener<?, ?>) {
-            submitRuntimeConsumer(info, state);
-        } else {
-            submitConsumer(info, state, deleteGroupOnShutdown);
-        }
+        submitConsumer(info, state, deleteGroupOnShutdown);
     }
 
-    private void submitRuntimeConsumer(ConsumerInfo info, ConsumerState state) {
-        // A queued task can wait forever behind long-lived poll loops. Acquire a worker before
-        // transferring ownership and keep it off the consumer until shutdown can see the registration.
-        long callerId = Thread.currentThread().threadId();
+    private void submitConsumer(ConsumerInfo info, ConsumerState state, boolean deleteGroupOnShutdown) {
+        // Submit outside the processor lock. A worker may poll only after shutdown can see the registration.
         var ready = new CompletableFuture<Boolean>();
         var accepted = new CompletableFuture<Boolean>();
-        var task = PropagatedContext.empty().propagate(() -> executorService.submit(() -> {
-            if (Thread.currentThread().threadId() == callerId) {
-                // A saturated executor with CallerRunsPolicy cannot provide a polling worker.
-                ready.complete(false);
-            } else if (ready.complete(true) && accepted.join()) {
-                state.threadPollLoop();
-            }
-        }));
+        Future<?> task = submitPollLoop(info.clientId, state, ready, accepted);
         try {
-            if (!ready.completeOnTimeout(false, 1, TimeUnit.SECONDS).join()) {
+            // Annotated consumers can queue during startup. Runtime ownership requires an available worker.
+            boolean available = state.consumerBean instanceof ProgrammaticListener<?, ?>
+                ? ready.completeOnTimeout(false, 1, TimeUnit.SECONDS).join()
+                : ready.getNow(true);
+            if (!available) {
                 throw new IllegalStateException("No polling worker available for Kafka consumer " + info.clientId);
             }
+            KafkaConsumerGroupManager manager = deleteGroupOnShutdown ? kafkaConsumerGroupManager.get() : null;
             synchronized (this) {
                 ensureAcceptingRegistrations();
+                if (manager != null) {
+                    manager.registerConsumerForGroupDeletion(info.clientId, state);
+                    manager.registerConsumerGroupIdForDeletion(info.groupId);
+                }
                 consumers.put(info.clientId, state);
-                accepted.complete(true);
             }
+            accepted.complete(true);
         } catch (RuntimeException | Error e) {
             accepted.complete(false);
-            task.cancel(false);
+            cancelPollLoop(task);
             throw e;
         }
     }
 
-    // Publish and submit together so shutdown cannot miss a newly registered consumer.
-    private synchronized void submitConsumer(ConsumerInfo info, ConsumerState state, boolean deleteGroupOnShutdown) {
-        ensureAcceptingRegistrations();
-        consumers.put(info.clientId, state);
+    private Future<?> submitPollLoop(String id, ConsumerState state, CompletableFuture<Boolean> ready,
+                                     CompletableFuture<Boolean> accepted) {
+        long callerId = Thread.currentThread().threadId();
         try {
-            if (deleteGroupOnShutdown) {
-                KafkaConsumerGroupManager manager = kafkaConsumerGroupManager.get();
-                manager.registerConsumerForGroupDeletion(info.clientId, state);
-                manager.registerConsumerGroupIdForDeletion(info.groupId);
-            }
             // The poll loop outlives the operation that registered the consumer.
-            PropagatedContext.empty().propagate(() -> executorService.submit(state::threadPollLoop));
-        } catch (RuntimeException | Error e) {
-            consumers.remove(info.clientId, state);
-            throw e;
+            return PropagatedContext.empty().propagate(() -> executorService.submit(() -> {
+                if (Thread.currentThread().threadId() == callerId) {
+                    // CallerRunsPolicy cannot provide a polling worker.
+                    ready.complete(false);
+                } else if (ready.complete(true) && accepted.join()) {
+                    state.threadPollLoop();
+                }
+            }));
+        } catch (RejectedExecutionException e) {
+            throw new IllegalStateException("Polling executor rejected Kafka consumer " + id, e);
+        }
+    }
+
+    private void cancelPollLoop(Future<?> task) {
+        task.cancel(false);
+        // A pool occupied by long-lived consumers may never dequeue a cancelled task.
+        ExecutorService target = executorService;
+        while (target instanceof InstrumentedExecutorService instrumented) {
+            target = instrumented.getTarget();
+        }
+        if (target instanceof ThreadPoolExecutor pool && task instanceof Runnable runnable) {
+            pool.remove(runnable);
         }
     }
 
