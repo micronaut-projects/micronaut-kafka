@@ -116,6 +116,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -421,6 +422,16 @@ class KafkaConsumerProcessor
             }
         });
         return ids;
+    }
+
+    /**
+     * After registration has stopped, wait for the poll loops without initiating shutdown
+     * or waiting for asynchronous listener results that do not occupy a polling worker.
+     */
+    CompletableFuture<Void> pollLoopsStopped() {
+        return CompletableFuture.allOf(consumers.values().stream()
+            .map(ConsumerState::getShutdownFuture)
+            .toArray(CompletableFuture[]::new));
     }
 
     private synchronized List<ConsumerState> beginShutdown() {
@@ -895,11 +906,11 @@ class KafkaConsumerProcessor
 
     private Future<?> submitPollLoop(String id, ConsumerState state, CompletableFuture<Boolean> ready,
                                      CompletableFuture<Boolean> accepted) {
-        long callerId = Thread.currentThread().threadId();
+        var submittingThread = new AtomicReference<>(Thread.currentThread());
         try {
             // The poll loop outlives the operation that registered the consumer.
             return PropagatedContext.empty().propagate(() -> executorService.submit(() -> {
-                if (Thread.currentThread().threadId() == callerId) {
+                if (Thread.currentThread() == submittingThread.get()) {
                     // CallerRunsPolicy cannot provide a polling worker.
                     ready.complete(false);
                 } else if (ready.complete(true) && accepted.join()) {
@@ -908,6 +919,9 @@ class KafkaConsumerProcessor
             }));
         } catch (RejectedExecutionException e) {
             throw new IllegalStateException("Polling executor rejected Kafka consumer " + id, e);
+        } finally {
+            // The same worker can legitimately dequeue the task after submit returns.
+            submittingThread.set(null);
         }
     }
 

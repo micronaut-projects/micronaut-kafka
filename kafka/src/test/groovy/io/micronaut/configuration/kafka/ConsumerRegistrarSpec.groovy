@@ -32,6 +32,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
@@ -156,6 +157,36 @@ class ConsumerRegistrarSpec extends Specification {
 
         cleanup:
         consumer.close()
+    }
+
+    void "an annotated poll loop queued on the only worker during startup runs after submission returns"() {
+        given:
+        def pool = Executors.newSingleThreadExecutor()
+        def limited = ApplicationContext.builder().properties([
+            'spec.name': 'ConsumerRegistrarSpec',
+            'kafka.enabled': true,
+            'kafka.health.enabled': false
+        ]).build()
+        limited.registerSingleton(ExecutorService, pool, Qualifiers.byName(TaskExecutors.MESSAGE_CONSUMER), false)
+        def polled = new CompletableFuture<Thread>()
+
+        when: 'the executor worker starts the annotated consumers and queues their loops behind itself'
+        def startup = CompletableFuture.supplyAsync({
+            limited.start()
+            def first = limited.getBean(Subscriptions).sources.first()
+            first.schedulePollTask { polled.complete(Thread.currentThread()) }
+            Thread.currentThread()
+        }, pool)
+        def worker = startup.get(5, TimeUnit.SECONDS)
+
+        then:
+        polled.get(5, TimeUnit.SECONDS).is(worker)
+        limited.getBean(ConsumerRegistrar).shutdownGracefully().get(5, TimeUnit.SECONDS) == null
+        limited.getBean(Subscriptions).sources.every { it.closed() }
+
+        cleanup:
+        limited.close()
+        pool.shutdownNow()
     }
 
     void "a saturated executor using #policy rejects startup and preserves ownership (annotated: #annotated)"() {

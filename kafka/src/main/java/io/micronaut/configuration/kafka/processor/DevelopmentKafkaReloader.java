@@ -231,6 +231,10 @@ final class DevelopmentKafkaReloader implements BeanRetentionPolicy,
     private void captureRuntimeIds(KafkaConsumerProcessor processor) {
         registrarGeneration++;
         pendingRuntimeIds.addAll(processor.stopAcceptingRegistrationsForReload());
+        if (!pendingRuntimeIds.isEmpty()) {
+            // A replacement can already exist while the old processor still occupies all workers.
+            registrarNotifications = CompletableFuture.allOf(registrarNotifications, processor.pollLoopsStopped());
+        }
     }
 
     @Override

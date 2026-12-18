@@ -28,6 +28,7 @@ import io.micronaut.core.annotation.Order
 import io.micronaut.inject.BeanDefinition
 import io.micronaut.inject.qualifiers.Qualifiers
 import io.micronaut.runtime.event.annotation.EventListener
+import io.micronaut.scheduling.TaskExecutors
 import jakarta.annotation.PreDestroy
 import jakarta.inject.Named
 import jakarta.inject.Singleton
@@ -44,6 +45,8 @@ import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -100,17 +103,34 @@ class KafkaReloadSpec extends Specification {
 
     void "a registrar looked up before the old processor finishes destruction restores runtime IDs once"() {
         given:
-        ApplicationContext context = devContext(true, ['spec.runtime-consumer': true, 'spec.pause-destruction': true])
+        def pool = Executors.newFixedThreadPool(1)
+        ApplicationContext context = ApplicationContext.builder()
+            .properties(kafkaProperties() + ['micronaut.dev.enabled': true, 'spec.runtime-consumer': true, 'spec.pause-destruction': true])
+            .beanDependencyTrackingEnabled(true)
+            .build()
+        context.registerSingleton(ExecutorService, pool, Qualifiers.byName(TaskExecutors.MESSAGE_CONSUMER), false)
+        context.start()
         def pause = context.getBean(PauseRegistrarDestruction)
         def owner = context.getBean(RuntimeConsumerOwner)
         def original = context.getBean(ConsumerRegistrar)
+        // Exactly one worker per annotated consumer plus the runtime consumer.
+        pool.maximumPoolSize = original.consumerIds.size() + 1
+        pool.corePoolSize = pool.maximumPoolSize
         owner.register(original)
         def first = owner.current
+        conditions.eventually {
+            assert first.polled
+            assert pool.activeCount == pool.maximumPoolSize
+        }
+        def notified = new CountDownLatch(1)
+        owner.onRegistration = { notified.countDown() }
 
         when:
         def recreation = CompletableFuture.runAsync { context.recreate(original) }
         assert pause.removed.await(5, TimeUnit.SECONDS)
         def replacement = context.getBean(ConsumerRegistrar)
+        // Hold destruction beyond the registration timeout. No workers are available yet.
+        assert !notified.await(1500, TimeUnit.MILLISECONDS)
         pause.resume.countDown()
         recreation.get(5, TimeUnit.SECONDS)
 
@@ -127,6 +147,7 @@ class KafkaReloadSpec extends Specification {
         cleanup:
         pause.resume.countDown()
         context.close()
+        pool.shutdownNow()
     }
 
     void "a failing owner does not prevent another owner restoring or leave stale IDs for the next reload"() {
