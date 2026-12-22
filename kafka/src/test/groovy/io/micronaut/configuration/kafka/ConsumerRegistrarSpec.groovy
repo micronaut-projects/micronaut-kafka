@@ -1,5 +1,6 @@
 package io.micronaut.configuration.kafka
 
+import io.micronaut.configuration.kafka.ConsumerRegistrar.RegistrationContext
 import io.micronaut.configuration.kafka.annotation.KafkaListener
 import io.micronaut.configuration.kafka.annotation.OffsetStrategy
 import io.micronaut.configuration.kafka.annotation.Topic
@@ -62,13 +63,43 @@ class ConsumerRegistrarSpec extends Specification {
         }
     }
 
+    void "optional registration settings preserve the original context and stay out of logs"() {
+        given:
+        def registration = new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {})
+        def config = ["sasl.jaas.config": "private-configuration"]
+
+        when:
+        def configured = registration.withExceptionHandler({}).withConfiguration(config)
+
+        then:
+        registration.configuration().isEmpty()
+        registration.exceptionHandler() == null
+        configured.configuration() == config
+        configured.exceptionHandler() != null
+        !configured.toString().contains("private-configuration")
+    }
+
+    void "registration rejects blank IDs and topics before taking ownership"() {
+        when:
+        new RegistrationContext<>(id, consumer, topic, OffsetStrategy.AUTO, {})
+
+        then:
+        thrown(IllegalArgumentException)
+        !consumer.closed()
+
+        where:
+        id        | topic
+        " "       | "orders"
+        "billing" | ""
+    }
+
     void "programmatic listeners use managed record delivery, commits and shutdown"() {
         given:
         enqueueRecords(1)
         def records = new LinkedBlockingQueue()
 
         when:
-        registrar.register("billing", consumer, "orders", OffsetStrategy.SYNC_PER_RECORD, { records.add(it) }, null)
+        registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.SYNC_PER_RECORD, { records.add(it) }))
 
         then:
         registry.getConsumer("billing").is(consumer)
@@ -104,11 +135,11 @@ class ConsumerRegistrarSpec extends Specification {
         def rejected = new MockConsumer<>("earliest")
         def polled = new CountDownLatch(1)
         consumer.schedulePollTask { polled.countDown() }
-        registrations.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+        registrations.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {}))
         assert polled.await(5, TimeUnit.SECONDS)
 
         when:
-        registrations.register("shipping", rejected, "orders", OffsetStrategy.AUTO, {}, null)
+        registrations.register(new RegistrationContext<>("shipping", rejected, "orders", OffsetStrategy.AUTO, {}))
 
         then:
         thrown(IllegalStateException)
@@ -117,7 +148,7 @@ class ConsumerRegistrarSpec extends Specification {
         pool.queue.empty
 
         when: 'the original worker is still occupied'
-        registrations.register("shipping", rejected, "orders", OffsetStrategy.AUTO, {}, null)
+        registrations.register(new RegistrationContext<>("shipping", rejected, "orders", OffsetStrategy.AUTO, {}))
 
         then:
         thrown(IllegalStateException)
@@ -127,7 +158,7 @@ class ConsumerRegistrarSpec extends Specification {
         when: 'the worker is released and the same ID is retried'
         consumer.wakeup()
         def replacement = new MockConsumer<>("earliest")
-        registrations.register("shipping", replacement, "orders", OffsetStrategy.AUTO, {}, null)
+        registrations.register(new RegistrationContext<>("shipping", replacement, "orders", OffsetStrategy.AUTO, {}))
 
         then:
         consumers.getConsumer("shipping").is(replacement)
@@ -147,7 +178,7 @@ class ConsumerRegistrarSpec extends Specification {
         executor.shutdown()
 
         when:
-        registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+        registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {}))
 
         then:
         def failure = thrown(IllegalStateException)
@@ -210,7 +241,7 @@ class ConsumerRegistrarSpec extends Specification {
                 def definition = limited.getBeanDefinition(AnnotatedListener)
                 processor.process(definition, definition.getRequiredMethod("receive", String))
             } else {
-                processor.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+                processor.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {}))
             }
         }
         startup.get(5, TimeUnit.SECONDS)
@@ -247,9 +278,9 @@ class ConsumerRegistrarSpec extends Specification {
         def config = [(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG): strategy]
 
         when:
-        registrar.register("billing", consumer, config, "orders", OffsetStrategy.AUTO, {
+        registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {
             throw new IllegalStateException("invalid order")
-        }, { errors.add(it) })
+        }).withConfiguration(config).withExceptionHandler { errors.add(it) })
 
         then:
         errors.poll(5, TimeUnit.SECONDS)?.cooperativeStickyAssignmentStrategy == cooperative
@@ -267,9 +298,9 @@ class ConsumerRegistrarSpec extends Specification {
 
         when:
         PropagatedContext.getOrEmpty().plus(marker).propagate({
-            registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {
+            registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {
                 seen.add(PropagatedContext.getOrEmpty().find(RegistrationMarker).isPresent())
-            }, null)
+            }))
             assert PropagatedContext.getOrEmpty().find(RegistrationMarker).get().is(marker)
         } as Runnable)
         enqueueRecords(2)
@@ -293,13 +324,13 @@ class ConsumerRegistrarSpec extends Specification {
         def committedBeforeDelivery = new CopyOnWriteArrayList<Long>()
 
         when:
-        registrar.register("billing", consumer, "orders", OffsetStrategy.SYNC_PER_RECORD, { record ->
+        registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.SYNC_PER_RECORD, { record ->
             committedBeforeDelivery.add(consumer.committed([partition] as Set)[partition]?.offset() ?: 0L)
             if (record.offset() == 0L) {
                 throw new IllegalStateException("invalid order")
             }
             delivered.add(record.offset())
-        }, { errors.add(it) })
+        }).withExceptionHandler { errors.add(it) })
 
         then:
         errors.poll(5, TimeUnit.SECONDS)?.cause?.message == "invalid order"
@@ -317,12 +348,12 @@ class ConsumerRegistrarSpec extends Specification {
         events.hold = consumer
         def duplicate = new MockConsumer<>("earliest")
         def first = CompletableFuture.runAsync {
-            registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+            registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {}))
         }
         assert events.subscribed.await(5, TimeUnit.SECONDS)
 
         when:
-        registrar.register("billing", duplicate, "other", OffsetStrategy.AUTO, {}, null)
+        registrar.register(new RegistrationContext<>("billing", duplicate, "other", OffsetStrategy.AUTO, {}))
 
         then:
         thrown(IllegalArgumentException)
@@ -332,7 +363,7 @@ class ConsumerRegistrarSpec extends Specification {
         when:
         events.release.countDown()
         first.get(5, TimeUnit.SECONDS)
-        registrar.register("billing", duplicate, "other", OffsetStrategy.AUTO, {}, null)
+        registrar.register(new RegistrationContext<>("billing", duplicate, "other", OffsetStrategy.AUTO, {}))
 
         then:
         thrown(IllegalArgumentException)
@@ -355,14 +386,14 @@ class ConsumerRegistrarSpec extends Specification {
         }
 
         when:
-        registrar.register("billing", broken, "orders", OffsetStrategy.AUTO, {}, null)
+        registrar.register(new RegistrationContext<>("billing", broken, "orders", OffsetStrategy.AUTO, {}))
 
         then:
         thrown(IllegalStateException)
         !registry.consumerIds.contains("billing")
 
         when:
-        registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+        registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {}))
 
         then:
         registry.getConsumer("billing").is(consumer)
@@ -383,7 +414,7 @@ class ConsumerRegistrarSpec extends Specification {
             events.hold = consumer
         }
         def registration = CompletableFuture.runAsync {
-            registrar.register(claimedId, consumer, "orders", OffsetStrategy.AUTO, {}, null)
+            registrar.register(new RegistrationContext<>(claimedId, consumer, "orders", OffsetStrategy.AUTO, {}))
         }
         if (state == 'starting') {
             assert events.subscribed.await(5, TimeUnit.SECONDS)
@@ -418,7 +449,7 @@ class ConsumerRegistrarSpec extends Specification {
             if (annotated) {
                 startAnnotatedListener()
             } else {
-                registrar.register("billing", consumer, "orders", OffsetStrategy.AUTO, {}, null)
+                registrar.register(new RegistrationContext<>("billing", consumer, "orders", OffsetStrategy.AUTO, {}))
             }
         }
         assert events.subscribed.await(5, TimeUnit.SECONDS)

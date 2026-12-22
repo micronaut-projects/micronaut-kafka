@@ -49,8 +49,9 @@ class ProgrammaticConsumerTest {
         );
         var consumer = new KafkaConsumer<>(config, new StringDeserializer(), new StringDeserializer());
         try {
-            registrar.register(groupId + "-" + topic, consumer, config, topic,
-                OffsetStrategy.SYNC_PER_RECORD, callback, null);
+            var registration = new ConsumerRegistrar.RegistrationContext<>(groupId + "-" + topic, consumer,
+                topic, OffsetStrategy.SYNC_PER_RECORD, callback);
+            registrar.register(registration.withConfiguration(config));
         } catch (RuntimeException e) {
             consumer.close();
             throw e;

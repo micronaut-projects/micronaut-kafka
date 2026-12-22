@@ -382,28 +382,22 @@ class KafkaConsumerProcessor
     }
 
     @Override
-    public <K, V> void register(String id, Consumer<K, V> consumer, Map<?, ?> configuration,
-                                String topic, OffsetStrategy offsetStrategy,
-                                java.util.function.Consumer<ConsumerRecord<K, V>> listener,
-                                @Nullable KafkaListenerExceptionHandler handler) {
-        ArgumentUtils.requireNonNull("listener", listener);
-        ArgumentUtils.requireNonNull("offsetStrategy", offsetStrategy);
-        if (id.isBlank() || topic.isBlank()) {
-            throw new IllegalArgumentException("Consumer ID and topic must be non-blank");
-        }
+    public <K, V> void register(RegistrationContext<K, V> context) {
+        String id = context.id();
+        Consumer<K, V> consumer = context.consumer();
         reserveRegistrationId(id);
         try {
             var definition = beanContext.getBeanDefinition(ProgrammaticListener.class);
             var method = definition.getRequiredMethod("receive", ConsumerRecord.class);
             List<ExecutableMethod<?, ?>> methods = List.of(method);
-            var topics = List.of(AnnotationValue.builder(Topic.class).value(topic).build());
+            var topics = List.of(AnnotationValue.builder(Topic.class).value(context.topic()).build());
             var errorStrategy = AnnotationValue.builder(ErrorStrategy.class)
                 .value(ErrorStrategyValue.RESUME_AT_NEXT_RECORD).build();
             var annotation = AnnotationValue.builder(KafkaListener.class).member("errorStrategy", errorStrategy).build();
-            var info = new ConsumerInfo(id, consumer.groupMetadata().groupId(), offsetStrategy,
-                annotation, configuration, methods, topics,
+            var info = new ConsumerInfo(id, consumer.groupMetadata().groupId(), context.offsetStrategy(),
+                annotation, context.configuration(), methods, topics,
                 matchingInterceptors(definition, methods));
-            startConsumer(info, topics, new ProgrammaticListener<>(listener, handler), consumer, false);
+            startConsumer(info, topics, new ProgrammaticListener<>(context.listener(), context.exceptionHandler()), consumer, false);
         } finally {
             startingConsumerIds.remove(id);
         }

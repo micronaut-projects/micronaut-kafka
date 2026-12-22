@@ -1,6 +1,7 @@
 package io.micronaut.configuration.kafka.processor.reload
 
 import io.micronaut.configuration.kafka.ConsumerRegistrar
+import io.micronaut.configuration.kafka.ConsumerRegistrar.RegistrationContext
 import io.micronaut.configuration.kafka.ConsumerRegistry
 import io.micronaut.configuration.kafka.KafkaConsumerFactory
 import io.micronaut.configuration.kafka.ProducerRegistry
@@ -156,7 +157,7 @@ class KafkaReloadSpec extends Specification {
         def owner = context.getBean(RuntimeConsumerOwner)
         def failing = context.getBean(FailingRuntimeOwner)
         def registrar = context.getBean(ConsumerRegistrar)
-        registrar.register('broken', new PollingMockConsumer<>(), 'broken-topic', OffsetStrategy.AUTO, {}, null)
+        registrar.register(new RegistrationContext<>('broken', new PollingMockConsumer<>(), 'broken-topic', OffsetStrategy.AUTO, {}))
         owner.register(registrar)
 
         when:
@@ -969,7 +970,7 @@ class RuntimeConsumerOwner {
         def consumer = new PollingMockConsumer<String, String>()
         try {
             onRegistration?.call('before')
-            registrar.register(id, consumer, 'runtime-topic', OffsetStrategy.AUTO, { received.add(it.value()) }, null)
+            registrar.register(new RegistrationContext<>(id, consumer, 'runtime-topic', OffsetStrategy.AUTO, { received.add(it.value()) }))
             current = consumer
         } catch (Exception e) {
             consumer.close()
