@@ -1,6 +1,6 @@
 [versions]
-micronaut = "5.3.0"
-micronaut-platform = "5.2.8"
+micronaut = "5.3.3"
+micronaut-platform = "5.2.11"
 micronaut-gradle-plugin = "5.1.0"
 micronaut-test = "5.2.0"
 managed-kafka = '4.4.0'
@@ -15,10 +15,10 @@ okafka-kafka-clients = '3.9.2'
 okafka-ojdbc = '23.26.4.0.0'
 
 micronaut-cache = "6.2.0"
-micronaut-micrometer = "6.1.2"
+micronaut-micrometer = "6.2.0"
 micronaut-reactor = "4.3.0"
 micronaut-serde = "3.2.6"
-micronaut-tracing = "8.3.0"
+micronaut-tracing = "8.4.0"
 
 [libraries]
 # Core
