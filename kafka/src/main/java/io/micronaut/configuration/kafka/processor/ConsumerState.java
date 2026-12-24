@@ -53,6 +53,7 @@ import reactor.core.publisher.Mono;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
@@ -606,20 +607,32 @@ abstract class ConsumerState {
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private void sendToDestination(Producer<?, ?> kafkaProducer, Callback callback, String topic, Object key, Object value, ConsumerRecord<?, ?> consumerRecord) {
+        Object payload = value;
+        List<Object> messages = null;
         // the messages that a batch listener returns arrive here one by one
-        final List<KafkaMessage<?, ?>> messages = info.isBatch ? null : info.kafkaMessages(topic, value);
+        if (!info.isBatch && value instanceof Iterable<?> values && info.returnsManyKafkaMessages(topic)) {
+            // it is read once, as it can be an iterable that allows no more
+            final List<Object> read = new ArrayList<>();
+            values.forEach(read::add);
+            if (read.stream().allMatch(KafkaMessage.class::isInstance)) {
+                messages = read;
+            } else if (!(value instanceof Collection<?>)) {
+                // the declared type can be an iterable of objects, and none of them may be lost
+                payload = read;
+            }
+        }
         for (String destinationTopic : info.sendToTopics(topic)) {
             if (messages != null) {
-                for (KafkaMessage message : messages) {
-                    final ProducerRecord producerRecord = createFromMessage(destinationTopic, message);
+                for (Object message : messages) {
+                    final ProducerRecord producerRecord = createFromMessage(destinationTopic, (KafkaMessage) message);
                     kafkaProducer.send(producerRecord, callback);
                 }
             } else {
                 final ProducerRecord producerRecord;
-                if (value instanceof KafkaMessage message) {
+                if (payload instanceof KafkaMessage message) {
                     producerRecord = createFromMessage(destinationTopic, message);
                 } else {
-                    producerRecord = new ProducerRecord(destinationTopic, null, key, value, consumerRecord.headers());
+                    producerRecord = new ProducerRecord(destinationTopic, null, key, payload, consumerRecord.headers());
                 }
                 LOG.trace("Sending record: {} for producer: {} {}", producerRecord, kafkaProducer, info.producerTransactionalId);
                 kafkaProducer.send(producerRecord, callback);

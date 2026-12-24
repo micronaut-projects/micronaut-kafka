@@ -30,8 +30,6 @@ import io.micronaut.core.annotation.Internal;
 import io.micronaut.core.annotation.Nullable;
 import io.micronaut.core.reflect.ReflectionUtils;
 import io.micronaut.core.type.Argument;
-import io.micronaut.core.type.ReturnType;
-import io.micronaut.core.type.TypeInformation;
 import io.micronaut.core.util.ArrayUtils;
 import io.micronaut.core.util.StringUtils;
 import io.micronaut.inject.ExecutableMethod;
@@ -42,16 +40,12 @@ import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -94,7 +88,7 @@ final class ConsumerInfo {
     private final Map<ExecutableMethod<Object, ?>, Optional<Argument<?>>> seekArgCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, Optional<Argument<?>>> ackArgCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, List<String>> sendToTopicsCache = new ConcurrentHashMap<>();
-    private final Map<ExecutableMethod<Object, ?>, Messages> messagesCache = new ConcurrentHashMap<>();
+    private final Map<ExecutableMethod<Object, ?>, Boolean> returnsManyKafkaMessagesCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, List<ConsumerRecordInterceptor<?, ?>>> consumerRecordInterceptorsByMethod;
 
     ConsumerInfo(
@@ -273,31 +267,15 @@ final class ConsumerInfo {
     }
 
     /**
-     * Reads the result once, as it can be an iterable that allows no more.
-     *
      * @param topic The topic
-     * @param result The result of the listener
-     * @return The messages that the result is made of, or {@code null} if it is a value to send as it is
+     * @return Whether the listener returns several messages, or a stage that completes with them
      */
-    @Nullable
-    List<KafkaMessage<?, ?>> kafkaMessages(String topic, Object result) {
-        final Messages declared = messagesCache.computeIfAbsent(methodForTopic(topic), executableMethod -> Messages.of(executableMethod.getReturnType()));
-        if (declared == Messages.NONE || !(result instanceof Iterable<?> values)) {
-            return null;
-        }
-        if (declared == Messages.UNKNOWN && !(result instanceof Collection<?>)) {
-            // it may be a value that allows to be read once, which is for its serializer to do
-            return null;
-        }
-        final List<KafkaMessage<?, ?>> messages = new ArrayList<>();
-        for (Object value : values) {
-            if (!(value instanceof KafkaMessage<?, ?> message)) {
-                // the declared type can be a collection of objects
-                return null;
-            }
-            messages.add(message);
-        }
-        return messages.isEmpty() && declared == Messages.UNKNOWN ? null : messages;
+    boolean returnsManyKafkaMessages(String topic) {
+        return returnsManyKafkaMessagesCache.computeIfAbsent(methodForTopic(topic), executableMethod -> {
+            final Argument<?> resultType = ListenerResultType.of(executableMethod.getReturnType());
+            return Iterable.class.isAssignableFrom(resultType.getType()) &&
+                resultType.getFirstTypeVariable().map(t -> t.getType().isAssignableFrom(KafkaMessage.class)).orElse(false);
+        });
     }
 
     @Nullable
@@ -408,26 +386,5 @@ final class ConsumerInfo {
     }
 
     private record PatternMethod(Pattern pattern, ExecutableMethod<Object, ?> method) {
-    }
-
-    /**
-     * Whether the type that a method declares is one of several messages.
-     */
-    private enum Messages {
-        NONE, SEVERAL, UNKNOWN;
-
-        static Messages of(ReturnType<?> returnType) {
-            TypeInformation<?> resultType = returnType;
-            if (returnType.isAsync()) {
-                // an asynchronous listener returns what its stage completes with
-                if (returnType.getType() != CompletionStage.class && returnType.getType() != CompletableFuture.class) {
-                    // a subtype can have type variables of its own, so it doesn't tell
-                    return UNKNOWN;
-                }
-                resultType = returnType.getFirstTypeVariable().orElse(Argument.OBJECT_ARGUMENT);
-            }
-            return Iterable.class.isAssignableFrom(resultType.getType())
-                && resultType.getFirstTypeVariable().map(t -> t.getType().isAssignableFrom(KafkaMessage.class)).orElse(false) ? SEVERAL : NONE;
-        }
     }
 }

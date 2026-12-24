@@ -8,6 +8,7 @@ import io.micronaut.context.annotation.Requires
 import io.micronaut.messaging.annotation.SendTo
 import org.apache.kafka.clients.admin.AdminClient
 import org.apache.kafka.clients.admin.AdminClientConfig
+import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.ConsumerRecords
 import org.apache.kafka.common.TopicPartition
 
@@ -123,9 +124,11 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         when:
         client.send("async-forward", "k", "one")
         client.send("async-forward-many", "k", "many")
+        client.send("async-forward-tagged", "k", "none")
         client.send("async-forward-tagged", "k", "tagged")
         client.send("async-forward-empty", "k", "empty")
         client.send("forward-once", "k", "once")
+        client.send("forward-once-values", "k", "value")
         client.send("async-forward-batch", "k", "batch")
         client.send("async-forward-batch-messages", "k", "async")
         client.send("sync-forward-batch-messages", "k", "sync")
@@ -133,9 +136,10 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         then:
         conditions.eventually {
             // the body of a KafkaMessage is written as JSON
-            assert forwarded.received as Set == ["ONE", '"many-1"', '"many-2"', "BATCH", '"async-message"', '"sync-message"', '"tagged-1"', '"once-1"', "[]"] as Set
-            // what can be iterated once is sent to both topics
-            assert forwarded.received.size() == 10
+            assert forwarded.received as Set == ["ONE", '"many-1"', '"many-2"', "BATCH", '"async-message"', '"sync-message"', '"tagged-1"', '"once-1"', "[]", '["value-1","value-2"]'] as Set
+            // an empty list of messages sends none, and what can be iterated once is sent to both topics
+            assert forwarded.received.size() == 11
+            assert forwarded.topicsOfOnce.sort(false) == ["async-forwarded", "async-forwarded-too"]
         }
     }
 
@@ -232,7 +236,7 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         @SendTo("async-forwarded")
         TaggedFuture<String> tagged(@KafkaKey String key, String value) {
             TaggedFuture<String> future = new TaggedFuture<>()
-            future.complete([KafkaMessage.Builder.<String, String> withBody(value + "-1").key(key).build()])
+            future.complete(value == "none" ? [] : [KafkaMessage.Builder.<String, String> withBody(value + "-1").key(key).build()])
             return future
         }
 
@@ -250,6 +254,14 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         Iterable<KafkaMessage<String, String>> once(@KafkaKey String key, String value) {
             Iterator<KafkaMessage<String, String>> messages = [KafkaMessage.Builder.<String, String> withBody(value + "-1").key(key).build()].iterator()
             return { messages } as Iterable<KafkaMessage<String, String>>
+        }
+
+        // values that are no messages are sent together
+        @Topic("forward-once-values")
+        @SendTo("async-forwarded")
+        Iterable<Object> onceValues(String value) {
+            Iterator<Object> values = [value + "-1", value + "-2"].iterator()
+            return { values } as Iterable<Object>
         }
     }
 
@@ -292,10 +304,14 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
     static class ForwardedListener {
 
         List<String> received = new CopyOnWriteArrayList<>()
+        List<String> topicsOfOnce = new CopyOnWriteArrayList<>()
 
         @Topic(["async-forwarded", "async-forwarded-too"])
-        void receive(String value) {
-            received.add(value)
+        void receive(ConsumerRecord<String, String> record) {
+            received.add(record.value())
+            if (record.value() == '"once-1"') {
+                topicsOfOnce.add(record.topic())
+            }
         }
     }
 }
