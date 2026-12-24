@@ -13,7 +13,7 @@ import java.util.List as JList
 
 // end::method[]
 
-@Requires(property = "spec.name", value = "BatchManualAckSpec")
+@Requires(property = "spec.name", value = "BatchAckSpec")
 @Singleton
 class BookListener:
 

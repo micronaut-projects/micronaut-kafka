@@ -29,8 +29,18 @@ class ListenerExamplesTest:
 
   @Test
   def testBatchAcknowledgement(): Unit =
-    val group = s"batch-${UUID.randomUUID()}"
+    val group = s"batch-ack-${UUID.randomUUID()}"
+    KafkaContext.run("BatchAckSpec", "micronaut.application.name" -> group) { _ =>
+      val sent = (0 to 2).map(KafkaBroker.send("all-the-books", _, "key", """{"title":"The Stand"}"""))
+      awaitCommitted(group, sent*)
+    }
+
+  @Test
+  def testBatchManualCommit(): Unit =
+    val group = s"batch-manual-${UUID.randomUUID()}"
     KafkaContext.run("BatchManualAckSpec", "micronaut.application.name" -> group) { _ =>
+      // Each of the two methods owns a partition before the records are sent, so each has to commit its own
+      await().atMost(30, SECONDS).ignoreExceptions().until(() => KafkaBroker.assignedMembers(group, "all-the-books") == 2)
       val sent = (0 to 2).map(KafkaBroker.send("all-the-books", _, "key", """{"title":"The Stand"}"""))
       awaitCommitted(group, sent*)
     }
@@ -73,6 +83,15 @@ class ListenerExamplesTest:
       for (topic, product) <- products do
         KafkaContext.awaitLog[topics.ProductListener](s"Got Product - $product by Wilson") {
           KafkaBroker.send(topic, 0, "Wilson", product)
+        }
+    }
+
+  @Test
+  def testCommonSupertype(): Unit =
+    KafkaContext.run("FavoriteEventListenerTest", earliest) { _ =>
+      for (event, message) <- Map("saved" -> "Ann saved Ball", "deleted" -> "Ann deleted Ball") do
+        KafkaContext.awaitLog[topics.FavoriteEventListener](message) {
+          KafkaBroker.send("favorites-events", 0, "Ann", s"""{"type":"$event","product":"Ball"}""")
         }
     }
 

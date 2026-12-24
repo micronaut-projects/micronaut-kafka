@@ -20,6 +20,8 @@ class TransactionalProducer(
       producer.send(ProducerRecord("messages", message))
       producer.commitTransaction() // <3>
     catch
-      case NonFatal(_) => producer.abortTransaction() // <4>
+      case NonFatal(e) =>
+        producer.abortTransaction() // <4>
+        throw e
 }
 // end::clazz[]

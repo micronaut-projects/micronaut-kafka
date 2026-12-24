@@ -49,6 +49,13 @@ object KafkaBroker:
       records.toList
     }
 
+  /** How many consumers of a group have at least one partition of the topic. */
+  def assignedMembers(group: String, topic: String): Int =
+    Using.resource(AdminClient.create(bootstrap.asJava)) { admin =>
+      admin.describeConsumerGroups(java.util.List.of(group)).all().get.get(group).members.asScala
+        .count(_.assignment.topicPartitions.asScala.exists(_.topic == topic))
+    }
+
   /** The offsets that a consumer group has committed, by partition. */
   def committedOffsets(group: String, topic: String): Map[Int, OffsetAndMetadata] =
     Using.resource(AdminClient.create(bootstrap.asJava)) { admin =>
