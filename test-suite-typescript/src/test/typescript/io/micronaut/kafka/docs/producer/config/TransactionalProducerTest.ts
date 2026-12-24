@@ -22,18 +22,21 @@ export class CommittedMessageListener {
 
 @MicronautTest({ environments: ["kafka"] })
 @Property({ name: "spec.name", value: "TransactionalProducerTest" })
+@Property({ name: "micronaut.executors.kafka-transactions.type", value: "fixed" })
+@Property({ name: "micronaut.executors.kafka-transactions.n-threads", value: "1" })
 export class TransactionalProducerTest {
     @Inject private readonly producer!: TransactionalProducer;
 
     @Inject private readonly listener!: CommittedMessageListener;
 
     @Test
-    async testEachMessageIsCommitted(): Promise<void> {
+    async testTransactionsOfOverlappingCallersAreCommitted(): Promise<void> {
         const { producer, listener } = this;
-        producer.send("one");
-        producer.send("two");
+        const messages = Array.from({ length: 20 }, (_, i) => `message-${i}`);
+        // every call is made before the first transaction ends
+        await Promise.all(messages.map(message => producer.send(message)));
 
-        await eventually(() => listener.messages.length === 2);
-        Assertions.assertEquals("one,two", listener.messages.join());
+        await eventually(() => listener.messages.length === messages.length);
+        Assertions.assertEquals([...messages].sort().join(), [...listener.messages].sort().join());
     }
 }

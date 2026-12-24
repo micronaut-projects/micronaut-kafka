@@ -1,20 +1,21 @@
 import { KafkaClient } from "java:io.micronaut.configuration.kafka.annotation";
 import { Requires } from "java:io.micronaut.context.annotation";
-import { OneObject } from "java:io.micronaut.context.typescript";
+import { Async, ExecuteOn } from "java:io.micronaut.scheduling.annotation";
 import { Singleton } from "java:jakarta.inject";
 import { Producer, ProducerRecord } from "java:org.apache.kafka.clients.producer";
 
 @Requires({ property: "spec.name", value: "TransactionalProducerTest" })
 // tag::clazz[]
-@OneObject // <1>
 @Singleton
 export class TransactionalProducer {
 
     constructor(@KafkaClient({ id: "my-client", transactionalId: "my-tx-id" })
-                private readonly producer: Producer<string, string>) { // <2>
+                private readonly producer: Producer<string, string>) { // <1>
     }
 
-    send(message: string): void {
+    @Async("kafka-transactions") // <2>
+    @ExecuteOn("kafka-transactions")
+    async send(message: string): Promise<void> {
         this.producer.beginTransaction(); // <3>
         try {
             this.producer.send(new ProducerRecord("messages", message));

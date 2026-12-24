@@ -20,15 +20,26 @@ snippet::io.micronaut.kafka.docs.producer.config.TransactionalProducer[tags = 'c
 
 [.lang-typescript]
 --
-<1> A producer has one transaction at a time. Without `@OneObject` each event loop has its own object, and two of them could use the producer at once; with it, one event loop runs the transactions one after another
-<2> The injected `Producer` is already initialized for transactions, so `initTransactions()` must not be called again
+<1> The injected `Producer` is already initialized for transactions, so `initTransactions()` must not be called again
+<2> `@Async` calls the method on the executor `kafka-transactions`, and `@ExecuteOn` lets it block there: the event loop of the caller does not wait for the broker
 <3> Every `send` operation is wrapped in a transaction
 <4> The transaction is committed once the records are sent
 <5> The transaction is aborted if sending fails
 --
 
 [.lang-typescript]
-NOTE: `commitTransaction()` waits for the broker, and the event loop of the `@OneObject` bean waits with it. Keep the transactions short, and don't add other work to this bean.
+--
+A producer has one transaction at a time, so the executor has one thread, which runs the transactions one after another:
+
+[configuration]
+----
+micronaut:
+  executors:
+    kafka-transactions:
+      type: fixed
+      n-threads: 1
+----
+--
 
 [NOTE]
 ====
