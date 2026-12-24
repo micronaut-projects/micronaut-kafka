@@ -578,7 +578,7 @@ abstract class ConsumerState {
             kafkaProducer = kafkaConsumerProcessor.getProducer(
                 Optional.ofNullable(info.producerClientId).orElseGet(() -> clientKeyId(info.groupId)),
                 (Class<?>) (key != null ? key.getClass() : byte[].class),
-                outgoing.value().getClass()
+                outgoing.type()
             );
         }
         Flux<RecordMetadata> result = Flux.create(emitter -> sendToDestination(emitter, kafkaProducer, topic, key, outgoing, consumerRecord, consumerRecords));
@@ -1026,5 +1026,13 @@ abstract class ConsumerState {
      * @param messages The messages, if it is an iterable of them
      */
     private record Outgoing(Object value, @Nullable List<Object> messages) {
+
+        /**
+         * @return The type to find the serializer by. Messages are sent one by one, for which that of the iterable that
+         * they are in is of no use.
+         */
+        Class<?> type() {
+            return messages != null ? KafkaMessage.class : value.getClass();
+        }
     }
 }

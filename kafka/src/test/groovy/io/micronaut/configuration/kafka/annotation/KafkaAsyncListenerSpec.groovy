@@ -320,6 +320,11 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
 
         @Override
         <T> Serde<T> getSerde(Class<T> type) {
+            if (type == Messages) {
+                // which no message in it can be written with
+                return Serdes.serdeFrom({ String topic, Messages messages -> new byte[messages.size()] } as Serializer<Messages>,
+                    { String topic, byte[] data -> new Messages() } as Deserializer<Messages>) as Serde<T>
+            }
             if (type != Names) {
                 return null
             }
