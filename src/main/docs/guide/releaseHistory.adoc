@@ -4,7 +4,7 @@ https://github.com/{githubSlug}/releases[https://github.com/{githubSlug}/release
 
 === Asynchronous listeners in Micronaut Kafka 6.4
 
-A `@KafkaListener` method that returns a `CompletionStage` is now waited for: offsets are committed and the next record is handled once the stage is complete, and `@SendTo` forwards what it completes with. Before, the stage was ignored and its failure lost. A method that shouldn't be waited for has to return `void`.
+A `@KafkaListener` method that returns a `CompletionStage` is now waited for: the next record is handled once the stage is complete, the offset strategy commits as it does after a method that returns, and `@SendTo` forwards what it completes with. Before, the stage was ignored and its failure lost. A method that shouldn't be waited for has to return `void`.
 
 === Upgrading to Micronaut Kafka 6.0
 

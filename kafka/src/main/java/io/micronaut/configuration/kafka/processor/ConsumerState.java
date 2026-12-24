@@ -606,10 +606,10 @@ abstract class ConsumerState {
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private void sendToDestination(Producer<?, ?> kafkaProducer, Callback callback, String topic, Object key, Object value, ConsumerRecord<?, ?> consumerRecord) {
+        // the messages that a batch listener returns arrive here one by one
+        final List<KafkaMessage<?, ?>> messages = info.isBatch ? null : info.kafkaMessages(topic, value);
         for (String destinationTopic : info.sendToTopics(topic)) {
-            // the messages that a batch listener returns arrive here one by one
-            if (!info.isBatch && info.returnsManyKafkaMessages(topic) && isKafkaMessages((Iterable<?>) value)) {
-                final Iterable<KafkaMessage> messages = (Iterable<KafkaMessage>) value;
+            if (messages != null) {
                 for (KafkaMessage message : messages) {
                     final ProducerRecord producerRecord = createFromMessage(destinationTopic, message);
                     kafkaProducer.send(producerRecord, callback);
@@ -625,18 +625,6 @@ abstract class ConsumerState {
                 kafkaProducer.send(producerRecord, callback);
             }
         }
-    }
-
-    /**
-     * The declared type can be a collection of objects, whose elements are messages or not.
-     */
-    private static boolean isKafkaMessages(Iterable<?> values) {
-        for (Object value : values) {
-            if (!(value instanceof KafkaMessage)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private void beginTransaction(Producer<?, ?> kafkaProducer) {

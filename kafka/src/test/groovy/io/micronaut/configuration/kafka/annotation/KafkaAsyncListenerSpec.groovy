@@ -23,7 +23,8 @@ import static io.micronaut.configuration.kafka.annotation.OffsetStrategy.SYNC_PE
 class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
 
     private static final List<String> TOPICS = ["async-order", "async-batch", "async-retry", "async-failure", "async-forward",
-                                                "async-forward-many", "async-forward-batch", "async-forward-batch-messages", "sync-forward-batch-messages", "async-forwarded"]
+                                                "async-forward-many", "async-forward-batch", "async-forward-batch-messages", "sync-forward-batch-messages", "async-forwarded",
+                                                "async-forward-tagged", "async-forward-empty", "forward-once", "async-forwarded-too"]
 
     @Override
     void afterKafkaStarted() {
@@ -122,6 +123,9 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         when:
         client.send("async-forward", "k", "one")
         client.send("async-forward-many", "k", "many")
+        client.send("async-forward-tagged", "k", "tagged")
+        client.send("async-forward-empty", "k", "empty")
+        client.send("forward-once", "k", "once")
         client.send("async-forward-batch", "k", "batch")
         client.send("async-forward-batch-messages", "k", "async")
         client.send("sync-forward-batch-messages", "k", "sync")
@@ -129,9 +133,10 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         then:
         conditions.eventually {
             // the body of a KafkaMessage is written as JSON
-            assert forwarded.received as Set == ["ONE", '"many-1"', '"many-2"', "BATCH", '"async-message"', '"sync-message"'] as Set
+            assert forwarded.received as Set == ["ONE", '"many-1"', '"many-2"', "BATCH", '"async-message"', '"sync-message"', '"tagged-1"', '"once-1"', "[]"] as Set
+            // what can be iterated once is sent to both topics
+            assert forwarded.received.size() == 10
         }
-        forwarded.received.size() == 6
     }
 
     private Long committed(String group, String topic) {
@@ -222,6 +227,37 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
                 (1..2).collect { KafkaMessage.Builder.<String, String> withBody(value + "-" + it).key(key).build() }
             }
         }
+
+        @Topic("async-forward-tagged")
+        @SendTo("async-forwarded")
+        TaggedFuture<String> tagged(@KafkaKey String key, String value) {
+            TaggedFuture<String> future = new TaggedFuture<>()
+            future.complete([KafkaMessage.Builder.<String, String> withBody(value + "-1").key(key).build()])
+            return future
+        }
+
+        // a list that is no list of messages is sent as it is, also an empty one
+        @Topic("async-forward-empty")
+        @SendTo("async-forwarded")
+        NamesFuture empty(String value) {
+            NamesFuture future = new NamesFuture()
+            future.complete([])
+            return future
+        }
+
+        @Topic("forward-once")
+        @SendTo(["async-forwarded", "async-forwarded-too"])
+        Iterable<KafkaMessage<String, String>> once(@KafkaKey String key, String value) {
+            Iterator<KafkaMessage<String, String>> messages = [KafkaMessage.Builder.<String, String> withBody(value + "-1").key(key).build()].iterator()
+            return { messages } as Iterable<KafkaMessage<String, String>>
+        }
+    }
+
+    // the type variable is not the type of the value
+    static class TaggedFuture<Tag> extends CompletableFuture<List<KafkaMessage<String, String>>> {
+    }
+
+    static class NamesFuture extends CompletableFuture<List<String>> {
     }
 
     @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
@@ -257,7 +293,7 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
 
         List<String> received = new CopyOnWriteArrayList<>()
 
-        @Topic("async-forwarded")
+        @Topic(["async-forwarded", "async-forwarded-too"])
         void receive(String value) {
             received.add(value)
         }
