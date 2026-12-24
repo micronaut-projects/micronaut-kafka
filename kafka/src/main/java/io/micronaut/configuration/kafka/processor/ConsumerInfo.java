@@ -30,6 +30,7 @@ import io.micronaut.core.annotation.Internal;
 import io.micronaut.core.annotation.Nullable;
 import io.micronaut.core.reflect.ReflectionUtils;
 import io.micronaut.core.type.Argument;
+import io.micronaut.core.type.TypeInformation;
 import io.micronaut.core.util.ArrayUtils;
 import io.micronaut.core.util.StringUtils;
 import io.micronaut.inject.ExecutableMethod;
@@ -88,7 +89,6 @@ final class ConsumerInfo {
     private final Map<ExecutableMethod<Object, ?>, Optional<Argument<?>>> seekArgCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, Optional<Argument<?>>> ackArgCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, List<String>> sendToTopicsCache = new ConcurrentHashMap<>();
-    private final Map<ExecutableMethod<Object, ?>, Boolean> returnsOneKafkaMessageCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, Boolean> returnsManyKafkaMessagesCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, List<ConsumerRecordInterceptor<?, ?>>> consumerRecordInterceptorsByMethod;
 
@@ -267,21 +267,13 @@ final class ConsumerInfo {
         );
     }
 
-    boolean returnsOneKafkaMessage(String topic) {
-        return returnsOneKafkaMessageCache.computeIfAbsent(methodForTopic(topic), executableMethod -> {
-            var returnType = executableMethod.getReturnType();
-            return returnType.getType().isAssignableFrom(KafkaMessage.class) ||
-                (returnType.isAsyncOrReactive() && returnType.getFirstTypeVariable()
-                    .map(t -> t.getType().isAssignableFrom(KafkaMessage.class))
-                    .orElse(false));
-        });
-    }
-
     boolean returnsManyKafkaMessages(String topic) {
         return returnsManyKafkaMessagesCache.computeIfAbsent(methodForTopic(topic), executableMethod -> {
             var returnType = executableMethod.getReturnType();
-            return Iterable.class.isAssignableFrom(returnType.getType()) &&
-                returnType.getFirstTypeVariable().map(t -> t.getType().isAssignableFrom(KafkaMessage.class)).orElse(false);
+            // an asynchronous listener returns what its stage completes with
+            TypeInformation<?> resultType = returnType.isAsync() ? returnType.getFirstTypeVariable().orElse(Argument.OBJECT_ARGUMENT) : returnType;
+            return Iterable.class.isAssignableFrom(resultType.getType()) &&
+                resultType.getFirstTypeVariable().map(t -> t.getType().isAssignableFrom(KafkaMessage.class)).orElse(false);
         });
     }
 

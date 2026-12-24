@@ -1,0 +1,265 @@
+package io.micronaut.configuration.kafka.annotation
+
+import io.micronaut.configuration.kafka.AbstractKafkaContainerSpec
+import io.micronaut.configuration.kafka.KafkaMessage
+import io.micronaut.configuration.kafka.exceptions.KafkaListenerException
+import io.micronaut.configuration.kafka.exceptions.KafkaListenerExceptionHandler
+import io.micronaut.context.annotation.Requires
+import io.micronaut.messaging.annotation.SendTo
+import org.apache.kafka.clients.admin.AdminClient
+import org.apache.kafka.clients.admin.AdminClientConfig
+import org.apache.kafka.clients.consumer.ConsumerRecords
+import org.apache.kafka.common.TopicPartition
+
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
+import java.util.concurrent.CopyOnWriteArrayList
+
+import static io.micronaut.configuration.kafka.annotation.ErrorStrategyValue.RETRY_ON_ERROR
+import static io.micronaut.configuration.kafka.annotation.OffsetReset.EARLIEST
+import static io.micronaut.configuration.kafka.annotation.OffsetStrategy.SYNC
+import static io.micronaut.configuration.kafka.annotation.OffsetStrategy.SYNC_PER_RECORD
+
+class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
+
+    private static final List<String> TOPICS = ["async-order", "async-batch", "async-retry", "async-failure", "async-forward",
+                                                "async-forward-many", "async-forward-batch", "async-forward-batch-messages", "sync-forward-batch-messages", "async-forwarded"]
+
+    @Override
+    void afterKafkaStarted() {
+        TOPICS.each { createTopic(it, 1, 1) }
+    }
+
+    void "the offset is committed and the next record handled once the future of the listener is complete"() {
+        given:
+        MyClient client = context.getBean(MyClient)
+        OrderedListener listener = context.getBean(OrderedListener)
+
+        when:
+        client.send("async-order", "k", "first")
+        client.send("async-order", "k", "second")
+
+        then:
+        conditions.eventually {
+            assert listener.received == ["first"]
+        }
+
+        when: "there is time to commit it and to handle the other one"
+        sleep(1000)
+
+        then:
+        listener.received == ["first"]
+        committed("async-order-group", "async-order") == null
+
+        when:
+        listener.done.complete(null)
+
+        then:
+        conditions.eventually {
+            assert listener.received == ["first", "second"]
+            assert committed("async-order-group", "async-order") == 2
+        }
+    }
+
+    void "the offsets of a batch are committed once the future of the listener is complete"() {
+        given:
+        MyClient client = context.getBean(MyClient)
+        BatchListener listener = context.getBean(BatchListener)
+
+        when:
+        client.send("async-batch", "k", "first")
+
+        then:
+        conditions.eventually {
+            assert listener.received == ["first"]
+        }
+
+        when: "there is time to commit it"
+        sleep(1000)
+
+        then:
+        committed("async-batch-group", "async-batch") == null
+
+        when:
+        listener.done.complete(null)
+
+        then:
+        conditions.eventually {
+            assert committed("async-batch-group", "async-batch") == 1
+        }
+    }
+
+    void "a record is retried if the future of the listener fails"() {
+        when:
+        context.getBean(MyClient).send("async-retry", "k", "value")
+
+        then:
+        conditions.eventually {
+            assert context.getBean(RetryListener).received == ["value", "value"]
+        }
+    }
+
+    void "a future that fails is handled as an exception of the listener"() {
+        given:
+        FailingListener listener = context.getBean(FailingListener)
+
+        when:
+        context.getBean(MyClient).send("async-failure", "k", "value")
+
+        then:
+        conditions.eventually {
+            assert listener.errors.size() == 1
+            assert listener.errors[0].cause instanceof IOException
+            assert listener.errors[0].cause.message == "boom value"
+        }
+    }
+
+    void "what the future completes with is forwarded"() {
+        given:
+        MyClient client = context.getBean(MyClient)
+        ForwardedListener forwarded = context.getBean(ForwardedListener)
+
+        when:
+        client.send("async-forward", "k", "one")
+        client.send("async-forward-many", "k", "many")
+        client.send("async-forward-batch", "k", "batch")
+        client.send("async-forward-batch-messages", "k", "async")
+        client.send("sync-forward-batch-messages", "k", "sync")
+
+        then:
+        conditions.eventually {
+            // the body of a KafkaMessage is written as JSON
+            assert forwarded.received as Set == ["ONE", '"many-1"', '"many-2"', "BATCH", '"async-message"', '"sync-message"'] as Set
+        }
+        forwarded.received.size() == 6
+    }
+
+    private Long committed(String group, String topic) {
+        try (AdminClient admin = AdminClient.create([(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG): bootstrapServers] as Map<String, Object>)) {
+            return admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata().get()[new TopicPartition(topic, 0)]?.offset()
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaClient
+    static interface MyClient {
+        void send(@Topic String topic, @KafkaKey String key, String value)
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaListener(groupId = "async-order-group", offsetReset = EARLIEST, offsetStrategy = SYNC_PER_RECORD)
+    static class OrderedListener {
+
+        List<String> received = new CopyOnWriteArrayList<>()
+        CompletableFuture<Void> done = new CompletableFuture<>()
+
+        @Topic("async-order")
+        CompletionStage<Void> receive(String value) {
+            received.add(value)
+            return done
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaListener(groupId = "async-batch-group", offsetReset = EARLIEST, offsetStrategy = SYNC, batch = true)
+    static class BatchListener {
+
+        List<String> received = new CopyOnWriteArrayList<>()
+        CompletableFuture<Void> done = new CompletableFuture<>()
+
+        @Topic("async-batch")
+        CompletionStage<Void> receive(List<String> values) {
+            received.addAll(values)
+            return done
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaListener(groupId = "async-retry-group", offsetReset = EARLIEST,
+        errorStrategy = @ErrorStrategy(value = RETRY_ON_ERROR, retryCount = 3, retryDelay = "10ms", exceptionTypes = IOException))
+    static class RetryListener {
+
+        List<String> received = new CopyOnWriteArrayList<>()
+
+        @Topic("async-retry")
+        CompletionStage<Void> receive(String value) {
+            received.add(value)
+            return received.size() > 1 ? CompletableFuture.completedFuture(null) : CompletableFuture.failedFuture(new IOException("boom"))
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaListener(groupId = "async-failure-group", offsetReset = EARLIEST)
+    static class FailingListener implements KafkaListenerExceptionHandler {
+
+        List<KafkaListenerException> errors = new CopyOnWriteArrayList<>()
+
+        @Topic("async-failure")
+        CompletionStage<Void> receive(String value) {
+            return CompletableFuture.runAsync { throw new IOException("boom " + value) }
+        }
+
+        @Override
+        void handle(KafkaListenerException exception) {
+            errors.add(exception)
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaListener(groupId = "async-forward-group", offsetReset = EARLIEST)
+    static class ForwardingListener {
+
+        @Topic("async-forward")
+        @SendTo("async-forwarded")
+        CompletableFuture<String> one(String value) {
+            return CompletableFuture.supplyAsync { value.toUpperCase() }
+        }
+
+        @Topic("async-forward-many")
+        @SendTo("async-forwarded")
+        CompletableFuture<List<KafkaMessage<String, String>>> many(@KafkaKey String key, String value) {
+            return CompletableFuture.supplyAsync {
+                (1..2).collect { KafkaMessage.Builder.<String, String> withBody(value + "-" + it).key(key).build() }
+            }
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaListener(groupId = "async-forward-batch-group", offsetReset = EARLIEST, batch = true)
+    static class BatchForwardingListener {
+
+        @Topic("async-forward-batch")
+        @SendTo("async-forwarded")
+        CompletableFuture<List<String>> receive(List<String> values) {
+            return CompletableFuture.supplyAsync { values*.toUpperCase() }
+        }
+
+        @Topic("async-forward-batch-messages")
+        @SendTo("async-forwarded")
+        CompletableFuture<List<KafkaMessage<String, String>>> receiveAsync(ConsumerRecords<String, String> records) {
+            return CompletableFuture.supplyAsync { messages(records) }
+        }
+
+        @Topic("sync-forward-batch-messages")
+        @SendTo("async-forwarded")
+        List<KafkaMessage<String, String>> receiveSync(ConsumerRecords<String, String> records) {
+            return messages(records)
+        }
+
+        private static List<KafkaMessage<String, String>> messages(ConsumerRecords<String, String> records) {
+            return records.collect { KafkaMessage.Builder.<String, String> withBody(it.value() + "-message").key(it.key()).build() }
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @KafkaListener(groupId = "async-forwarded-group", offsetReset = EARLIEST)
+    static class ForwardedListener {
+
+        List<String> received = new CopyOnWriteArrayList<>()
+
+        @Topic("async-forwarded")
+        void receive(String value) {
+            received.add(value)
+        }
+    }
+}
