@@ -7,7 +7,8 @@ import { Product } from "../../Product";
 import { Requires } from "java:io.micronaut.context.annotation";
 
 @Requires({ property: "spec.name", value: "SendToProductListenerTest" })
-@KafkaListener({ offsetReset: OffsetReset.EARLIEST })
+// a consumer group for each method: both receive every product
+@KafkaListener({ offsetReset: OffsetReset.EARLIEST, uniqueGroupId: true, uniqueGroupIdDeleteOnShutdown: true })
 export class ProductListener {
 
     // tag::method[]

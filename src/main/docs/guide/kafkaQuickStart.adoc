@@ -86,7 +86,7 @@ snippet::io.micronaut.kafka.docs.quickstart.ProductClient[tags="imports,clazz", 
 <4> It is also possible for the topic to be dynamic by making it a method argument
 
 [.lang-typescript]
-NOTE: The client is an abstract class whose methods return `provided()`; Micronaut generates the implementation. TypeScript has no overloads, so the second method has another name.
+NOTE: The client is an abstract class whose methods return `provided()`; Micronaut generates the implementation. Overloads of a TypeScript method share one implementation and cannot have annotations of their own, so the second method has another name.
 
 NOTE: You can omit the key, however this will result in a `null` key which means Kafka will not know how to partition the record.
 

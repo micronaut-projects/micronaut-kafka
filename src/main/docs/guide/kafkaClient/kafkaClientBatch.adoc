@@ -8,7 +8,11 @@ For example the following method will send a serialized array:
 
 .Sending Arrays and Lists
 
-snippet::io.micronaut.kafka.docs.consumer.batch.BookClient[tags="lists,arrays", indent = 0]
+snippet::io.micronaut.kafka.docs.consumer.batch.BookClient[tags="lists,arrays", indent = 0, languages="java,kotlin,groovy,python"]
+
+.Sending Arrays and Lists
+
+snippet::io.micronaut.kafka.docs.consumer.batch.BookClient[tags="lists", indent = 0, languages="typescript"]
 
 Instead of a sending a serialized array you may wish to instead send batches of link:{kafkaapi}/org/apache/kafka/clients/producer/ProducerRecord.html[ProducerRecord] either synchronously or asynchronously.
 

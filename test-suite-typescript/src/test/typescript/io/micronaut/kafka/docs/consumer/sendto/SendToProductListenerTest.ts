@@ -19,8 +19,8 @@ export class SendToProductListenerTest {
         const { client, listener } = this;
         await client.send("Nike", new Product("Blue Trainers", 5));
 
-        // the methods of the listener share a consumer group: one of them receives the product and sends its quantity
-        await eventually(() => listener.quantities.length > 0);
-        Assertions.assertEquals("Nike|5", listener.quantities.join());
+        // each of the two methods of the listener receives the product and sends its quantity once
+        await eventually(() => listener.quantities.length === 2);
+        Assertions.assertEquals("Nike|5,Nike|5", listener.quantities.join());
     }
 }
