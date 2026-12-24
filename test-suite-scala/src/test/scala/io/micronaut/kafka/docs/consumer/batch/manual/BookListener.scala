@@ -9,8 +9,15 @@ import jakarta.inject.Singleton
 import org.apache.kafka.clients.consumer.{Consumer, ConsumerRecord, ConsumerRecords, OffsetAndMetadata}
 import org.apache.kafka.common.TopicPartition
 
+// tag::method[]
 import java.util.List as JList
+// end::method[]
+// tag::method[]
+// tag::consumerRecords[]
 import scala.jdk.CollectionConverters.*
+
+// end::consumerRecords[]
+// end::method[]
 
 @Requires(property = "spec.name", value = "BatchManualAckSpec")
 @Singleton

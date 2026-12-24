@@ -8,7 +8,10 @@ import io.micronaut.kafka.docs.consumer.batch.Book
 import io.micronaut.messaging.Acknowledgement
 import jakarta.inject.Singleton
 
+// tag::method[]
 import java.util.List as JList
+
+// end::method[]
 
 @Requires(property = "spec.name", value = "BatchManualAckSpec")
 @Singleton

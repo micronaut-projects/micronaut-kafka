@@ -6,8 +6,10 @@ import io.micronaut.context.annotation.Requires
 import io.micronaut.messaging.annotation.SendTo
 import org.apache.kafka.common.IsolationLevel
 
-import java.util.List as JList
+// tag::transactional[]
 import scala.jdk.CollectionConverters.*
+
+// end::transactional[]
 
 @Requires(property = "spec.name", value = "WordCounterTest")
 // tag::transactional[]

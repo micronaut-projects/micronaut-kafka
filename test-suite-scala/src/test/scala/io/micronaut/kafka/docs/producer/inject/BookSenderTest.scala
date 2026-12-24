@@ -5,8 +5,11 @@ import io.micronaut.testcontainers.kafka.Kafka
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 
+// tag::test[]
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
+
+// end::test[]
 
 class BookSenderTest:
 
