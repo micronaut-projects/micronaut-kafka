@@ -18,7 +18,10 @@ micronaut-cache = "6.2.0"
 micronaut-micrometer = "6.2.0"
 micronaut-reactor = "4.3.0"
 micronaut-serde = "3.2.6"
+micronaut-scala = "1.0.0-M3"
 micronaut-tracing = "8.4.0"
+# The Micronaut compiler plugin is published once per full Scala version, so this has to be a version it supports
+scala = "3.9.0"
 
 [libraries]
 # Core
@@ -38,6 +41,8 @@ micronaut-cache = { module = "io.micronaut.cache:micronaut-cache-bom", version.r
 micronaut-micrometer = { module = "io.micronaut.micrometer:micronaut-micrometer-bom", version.ref = "micronaut-micrometer" }
 micronaut-reactor = { module = "io.micronaut.reactor:micronaut-reactor-bom", version.ref = "micronaut-reactor" }
 micronaut-serde = { module = "io.micronaut.serde:micronaut-serde-bom", version.ref = "micronaut-serde" }
+micronaut-runtime-scala = { module = "io.micronaut.scala:micronaut-runtime-scala", version.ref = "micronaut-scala" }
+scala3-library = { module = "org.scala-lang:scala3-library_3", version.ref = "scala" }
 micronaut-tracing = { module = "io.micronaut.tracing:micronaut-tracing-bom", version.ref = "micronaut-tracing" }
 micronaut-test = { module = "io.micronaut.test:micronaut-test-bom", version.ref = "micronaut-test" }
 testcontainers = { module = "org.testcontainers:testcontainers" }

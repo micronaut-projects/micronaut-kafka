@@ -82,6 +82,9 @@ snippet::io.micronaut.kafka.docs.quickstart.ProductClient[tags="imports,clazz", 
 <3> The method defines two parameters: The parameter that is the Kafka key and the value.
 <4> It is also possible for the topic to be dynamic by making it a method argument
 
+[.multi-language-text.lang-scala]
+NOTE: The topics of `@Topic` and `@SendTo` are arrays, so Scala needs `Array(...)` also for a single topic.
+
 NOTE: You can omit the key, however this will result in a `null` key which means Kafka will not know how to partition the record.
 
 At compile time Micronaut will produce an implementation of the above interface. You can retrieve an instance of `ProductClient` either by looking up the bean from the api:context.ApplicationContext[] or by injecting the bean with `@Inject`:
@@ -90,8 +93,8 @@ At compile time Micronaut will produce an implementation of the above interface.
 
 snippet::io.micronaut.kafka.docs.quickstart.QuickstartTest[tags=quickstart, indent=0]
 
-[.lang-java.lang-kotlin.lang-groovy]
-Note that since the `sendProduct` method returns `void` this means the method will send the `ProducerRecord` and block until the response is received. You can specify an executor and return either a `CompletableFuture` or rs:Publisher[] to support non-blocking message delivery. When using `CompletableFuture`, a multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.
+[.lang-java.lang-kotlin.lang-groovy.lang-scala]
+Note that since the `sendProduct` method returns `void` (`Unit` in Scala) this means the method will send the `ProducerRecord` and block until the response is received. You can specify an executor and return either a `CompletableFuture` or rs:Publisher[] to support non-blocking message delivery. When using `CompletableFuture`, a multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.
 
 [.lang-python]
 Note that since the `send_product` method returns `None` this means the method will send the `ProducerRecord` and block until the response is received. You can specify an executor and return either a `CompletableFuture` or rs:Publisher[] to support non-blocking message delivery. When using `CompletableFuture`, a multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.
