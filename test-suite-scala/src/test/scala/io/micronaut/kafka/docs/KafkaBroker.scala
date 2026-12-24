@@ -3,7 +3,7 @@ package io.micronaut.kafka.docs
 import io.micronaut.testcontainers.kafka.Kafka
 import org.apache.kafka.clients.admin.{AdminClient, NewTopic}
 import org.apache.kafka.clients.consumer.{ConsumerRecord, KafkaConsumer, OffsetAndMetadata}
-import org.apache.kafka.clients.producer.{KafkaProducer, ProducerRecord}
+import org.apache.kafka.clients.producer.{KafkaProducer, ProducerRecord, RecordMetadata}
 import org.apache.kafka.common.serialization.{StringDeserializer, StringSerializer}
 
 import java.time.Duration
@@ -30,7 +30,7 @@ object KafkaBroker:
       admin.createTopics(topics.map((name, partitions) => NewTopic(name, partitions, 1.toShort)).toList.asJava).all().get
     }
 
-  def send(topic: String, partition: Int, key: String, value: String): Unit =
+  def send(topic: String, partition: Int, key: String, value: String): RecordMetadata =
     Using.resource(KafkaProducer(bootstrap.asJava, StringSerializer(), StringSerializer())) { producer =>
       producer.send(ProducerRecord(topic, partition, key, value)).get
     }

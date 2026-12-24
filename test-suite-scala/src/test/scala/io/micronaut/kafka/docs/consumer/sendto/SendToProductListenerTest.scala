@@ -14,5 +14,5 @@ class SendToProductListenerTest:
       ctx.getBean(classOf[ProductClient]).send("Nike", Product("Blue Trainers", 5))
 
       val listener = ctx.getBean(classOf[QuantityListener])
-      await().atMost(10, SECONDS).until(() => listener.quantity.contains(5))
+      await().atMost(10, SECONDS).until(() => listener.quantities.get("Nike").contains(5))
     }

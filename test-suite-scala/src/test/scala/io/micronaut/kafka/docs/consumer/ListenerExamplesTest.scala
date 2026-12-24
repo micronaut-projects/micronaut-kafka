@@ -4,6 +4,7 @@ import io.micronaut.configuration.kafka.annotation.{KafkaListener, OffsetReset, 
 import io.micronaut.context.annotation.Requires
 import io.micronaut.kafka.docs.consumer.scope.ProductMetadata
 import io.micronaut.kafka.docs.{KafkaBroker, KafkaContext}
+import org.apache.kafka.clients.producer.RecordMetadata
 import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.Assertions.{assertEquals, assertNotEquals}
 import org.junit.jupiter.api.Test
@@ -30,24 +31,24 @@ class ListenerExamplesTest:
   def testBatchAcknowledgement(): Unit =
     val group = s"batch-${UUID.randomUUID()}"
     KafkaContext.run("BatchManualAckSpec", "micronaut.application.name" -> group) { _ =>
-      for partition <- 0 to 2 do KafkaBroker.send("all-the-books", partition, "key", """{"title":"The Stand"}""")
-      awaitCommitted(group, "all-the-books", 0, 1, 2)
+      val sent = (0 to 2).map(KafkaBroker.send("all-the-books", _, "key", """{"title":"The Stand"}"""))
+      awaitCommitted(group, sent*)
     }
 
   @Test
   def testAcknowledgement(): Unit =
     val group = s"ack-${UUID.randomUUID()}"
     KafkaContext.run("AckProductListenerTest", "micronaut.application.name" -> group) { _ =>
-      KafkaBroker.send("awesome-products", 0, "Nike", """{"name":"Trainers","quantity":1}""")
-      awaitCommitted(group, "awesome-products", 0)
+      val sent = KafkaBroker.send("awesome-products", 0, "Nike", """{"name":"Trainers","quantity":1}""")
+      awaitCommitted(group, sent)
     }
 
   @Test
   def testManualCommit(): Unit =
     val group = s"manual-${UUID.randomUUID()}"
     KafkaContext.run("ManualProductListenerTest", "micronaut.application.name" -> group) { _ =>
-      KafkaBroker.send("awesome-products", 0, "Nike", """{"name":"Trainers","quantity":1}""")
-      awaitCommitted(group, "awesome-products", 0)
+      val sent = KafkaBroker.send("awesome-products", 0, "Nike", """{"name":"Trainers","quantity":1}""")
+      awaitCommitted(group, sent)
       assertEquals("my metadata", KafkaBroker.committedOffsets(group, "awesome-products")(0).metadata)
     }
 
@@ -62,11 +63,16 @@ class ListenerExamplesTest:
 
   @Test
   def testTopics(): Unit =
-    val names = Map("fun-products" -> "Ball", "awesome-products" -> "Racket", "products-new" -> "Net")
+    // other tests read the products of awesome-products as JSON
+    val products = Map(
+      "fun-products" -> "Ball",
+      "awesome-products" -> """{"name":"Racket","quantity":1}""",
+      "products-new" -> "Net"
+    )
     KafkaContext.run("TopicsProductListenerTest", earliest) { _ =>
-      for (topic, name) <- names do
-        KafkaContext.awaitLog[topics.ProductListener](s"Got Product - $name by Wilson") {
-          KafkaBroker.send(topic, 0, "Wilson", name)
+      for (topic, product) <- products do
+        KafkaContext.awaitLog[topics.ProductListener](s"Got Product - $product by Wilson") {
+          KafkaBroker.send(topic, 0, "Wilson", product)
         }
     }
 
@@ -90,10 +96,11 @@ class ListenerExamplesTest:
       assertNotEquals(listener.ids.get(0), listener.ids.get(1))
     }
 
-  private def awaitCommitted(group: String, topic: String, partitions: Int*): Unit =
+  /** Waits until the group has committed these records, which were sent to one topic. */
+  private def awaitCommitted(group: String, records: RecordMetadata*): Unit =
     await().atMost(30, SECONDS).until { () =>
-      val committed = KafkaBroker.committedOffsets(group, topic)
-      partitions.forall(partition => committed.get(partition).exists(_.offset > 0))
+      val committed = KafkaBroker.committedOffsets(group, records.head.topic)
+      records.forall(record => committed.get(record.partition).exists(_.offset > record.offset))
     }
 
 @Requires(property = "spec.name", value = "KafkaScopeTest")
