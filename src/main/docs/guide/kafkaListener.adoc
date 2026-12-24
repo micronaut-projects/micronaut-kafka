@@ -24,7 +24,11 @@ snippet::io.micronaut.kafka.docs.consumer.threads.ScalingThreadsListener[tags="a
 
 The above example will create 10 link:{kafkaapi}/org/apache/kafka/clients/consumer/KafkaConsumer.html[KafkaConsumer] instances, each running in a unique thread and participating in the `myGroup` consumer group.
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 NOTE: @KafkaListener beans are by default singleton. When using multiple threads you must either synchronize access to local state or declare the bean as `@Prototype`.
+
+[.lang-typescript]
+NOTE: TypeScript listeners run on the event loops, and each event loop has its own instance of the listener. The consumer thread waits until the method returns. A method annotated with `@ExecuteOn(TaskExecutors.MESSAGE_CONSUMER)` runs on the consumer thread instead, where it may block. To keep state in a field that all records share, annotate the listener with `@OneObject`: its records are then handled one after another, whatever the number of threads.
 
 You can also make your number of threads configurable by using `threadsValue`:
 

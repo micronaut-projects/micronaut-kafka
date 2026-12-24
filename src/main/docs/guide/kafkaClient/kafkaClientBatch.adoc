@@ -1,6 +1,10 @@
 By default if you define a method that takes a container type such as a jdk:java.util.List[] the list will be serialized using the specified `value.serializer` (the default will result in a JSON array).
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 For example the following two methods will both send serialized arrays:
+
+[.lang-typescript]
+For example the following method will send a serialized array:
 
 .Sending Arrays and Lists
 
@@ -12,15 +16,23 @@ To do this you can specify a value of `true` to the `batch` member of the ann:co
 
 .Sending `ProducerRecord` batches
 
-snippet::io.micronaut.kafka.docs.consumer.batch.BookClient[tags="clazz,lists"]
+snippet::io.micronaut.kafka.docs.consumer.batch.BookClient[tags="clazz,lists", languages="java,kotlin,groovy,python"]
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 In the above case instead of sending a serialized array the client implementation will iterate over each item in the list and send a `ProducerRecord` for each. The previous example is blocking, however you can return a reactive type if desired:
+
+[.lang-typescript]
+With an `AsyncIterable` as the return type, the client implementation will iterate over each item in the list and send a `ProducerRecord` for each when the result is read with `for await`. A method that returns a `Promise` sends the serialized array also if `batch` is `true`:
 
 .Sending `ProducerRecord` batches Reactively
 
 snippet::io.micronaut.kafka.docs.consumer.batch.BookClient[tags="clazz,reactive"]
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 You can also use an unbound reactive type such as `Flux` as the source of your batch data:
+
+[.lang-typescript]
+You can also use an `AsyncIterable` as the source of your batch data:
 
 .Sending `ProducerRecord` batches from a Flux
 

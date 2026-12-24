@@ -17,7 +17,16 @@ The previous example can be tested in JUnit with the following test:
 
 snippet::io.micronaut.kafka.docs.producer.inject.BookSenderTest[tags=test, indent=0]
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
+--
 <1> A Kafka docker container is used
 <2> The `BookSender` is retrieved from the api:context.ApplicationContext[] and a `ProducerRecord` sent
+--
+
+[.lang-typescript]
+--
+<1> The test waits for the `Future` with `get()`, which blocks, so it runs on a thread that may block
+<2> The `BookSender` is retrieved from the api:context.ApplicationContext[] and a `ProducerRecord` sent
+--
 
 By using the link:{kafkaapi}/org/apache/kafka/clients/producer/KafkaProducer.html[KafkaProducer] API directly you open up even more options if you require transactions (exactly-once delivery) or want control over when records are flushed etc.

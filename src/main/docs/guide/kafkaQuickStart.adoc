@@ -30,7 +30,10 @@ TIP: You can also set the environment variable `KAFKA_BOOTSTRAP_SERVERS` to a co
 
 If you resolve the Kafka brokers at application startup, you can also provide `kafka.bootstrap.servers` from an `ApplicationContextConfigurer`:
 
-snippet::io.micronaut.kafka.docs.quickstart.RuntimeBootstrapServers[tags="imports,clazz", indent=0]
+snippet::io.micronaut.kafka.docs.quickstart.RuntimeBootstrapServers[tags="imports,clazz", indent=0, languages="java,kotlin,groovy,python"]
+
+[.lang-typescript]
+NOTE: An `ApplicationContextConfigurer` runs before the event loops that run TypeScript exist, so it cannot be written in TypeScript. Set the environment variable `KAFKA_BOOTSTRAP_SERVERS`, or write the configurer in Java.
 
 The `kafka.bootstrap.servers` value must be available before Kafka clients are initialized.
 
@@ -82,6 +85,9 @@ snippet::io.micronaut.kafka.docs.quickstart.ProductClient[tags="imports,clazz", 
 <3> The method defines two parameters: The parameter that is the Kafka key and the value.
 <4> It is also possible for the topic to be dynamic by making it a method argument
 
+[.lang-typescript]
+NOTE: The client is an abstract class whose methods return `provided()`; Micronaut generates the implementation. TypeScript has no overloads, so the second method has another name.
+
 NOTE: You can omit the key, however this will result in a `null` key which means Kafka will not know how to partition the record.
 
 At compile time Micronaut will produce an implementation of the above interface. You can retrieve an instance of `ProductClient` either by looking up the bean from the api:context.ApplicationContext[] or by injecting the bean with `@Inject`:
@@ -95,6 +101,9 @@ Note that since the `sendProduct` method returns `void` this means the method wi
 
 [.lang-python]
 Note that since the `send_product` method returns `None` this means the method will send the `ProducerRecord` and block until the response is received. You can specify an executor and return either a `CompletableFuture` or rs:Publisher[] to support non-blocking message delivery. When using `CompletableFuture`, a multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.
+
+[.lang-typescript]
+Note that since the `sendProduct` method returns a `Promise`, the caller does not wait for the response unless it awaits the promise, which is rejected if the record could not be sent. The `send` method of the Kafka producer itself can block the calling thread, here an event loop, so specify an executor as described in <<kafkaClientMethods,Defining @KafkaClient Methods>>. A multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.
 
 == Creating a Kafka Consumer with @KafkaListener
 
@@ -110,6 +119,9 @@ snippet::io.micronaut.kafka.docs.quickstart.ProductListener[tags="imports,clazz"
 <1> The ann:configuration.kafka.annotation.KafkaListener[] is used with `offsetReset` set to `EARLIEST` which makes the listener start listening to messages from the beginning of the partition.
 <2> The ann:configuration.kafka.annotation.Topic[] annotation is again used to indicate which topic(s) to subscribe to.
 <3> The `receive` method defines 2 arguments: The argument that will receive the key and the argument that will receive the value.
+
+[.lang-typescript]
+IMPORTANT: Do not make a listener method `async`. Micronaut does not wait for the promise it returns: a failure after an `await` reaches no exception handler, and the record is handled as if it had been processed. To call asynchronous code from a listener, write an `async *` method that returns an `AsyncIterable`, see <<kafkaListenerMethods,Defining @KafkaListener Methods>>.
 
 == Disabling Kafka
 If for some reason, you need to disable the creation of kafka consumers, or producers, you can through configuration:
