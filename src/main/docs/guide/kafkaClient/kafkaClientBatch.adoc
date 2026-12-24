@@ -6,6 +6,9 @@ For example the following two methods will both send serialized arrays:
 
 snippet::io.micronaut.kafka.docs.consumer.batch.BookClient[tags="lists,arrays", indent = 0]
 
+[.multi-language-text.lang-scala]
+NOTE: Declare a list that you send as a `java.util.List`. With `batch = true` a Scala `List` is not sent as one record for each item. Listener methods can receive a Scala `List`.
+
 Instead of a sending a serialized array you may wish to instead send batches of link:{kafkaapi}/org/apache/kafka/clients/producer/ProducerRecord.html[ProducerRecord] either synchronously or asynchronously.
 
 To do this you can specify a value of `true` to the `batch` member of the ann:configuration.kafka.annotation.KafkaClient[] annotation:
