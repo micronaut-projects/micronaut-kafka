@@ -5,6 +5,9 @@ import io.micronaut.configuration.kafka.annotation.{KafkaListener, Topic}
 import io.micronaut.context.annotation.Requires
 import org.slf4j.LoggerFactory
 import reactor.core.publisher.Flux
+
+import java.util.List as JList
+import scala.jdk.CollectionConverters.*
 // end::imports[]
 
 @Requires(property = "spec.name", value = "BatchBookListenerTest")
@@ -17,8 +20,8 @@ class BookListener {
 
   // tag::method[]
   @Topic(Array("all-the-books"))
-  def receiveList(books: List[Book]): Unit = // <2>
-    for book <- books do
+  def receiveList(books: JList[Book]): Unit = // <2>
+    for book <- books.asScala do
       log.info("Got Book = {}", book.title) // <3>
   // end::method[]
 

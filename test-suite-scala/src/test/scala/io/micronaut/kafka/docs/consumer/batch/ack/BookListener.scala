@@ -6,14 +6,18 @@ import io.micronaut.configuration.kafka.annotation.{KafkaListener, Topic}
 import io.micronaut.context.annotation.Requires
 import io.micronaut.kafka.docs.consumer.batch.Book
 import io.micronaut.messaging.Acknowledgement
+import jakarta.inject.Singleton
+
+import java.util.List as JList
 
 @Requires(property = "spec.name", value = "BatchManualAckSpec")
+@Singleton
 class BookListener:
 
   // tag::method[]
   @KafkaListener(offsetReset = EARLIEST, offsetStrategy = DISABLED, batch = true) // <1>
   @Topic(Array("all-the-books"))
-  def receive(books: List[Book], acknowledgement: Acknowledgement): Unit = // <2>
+  def receive(books: JList[Book], acknowledgement: Acknowledgement): Unit = // <2>
 
     // process the books
 

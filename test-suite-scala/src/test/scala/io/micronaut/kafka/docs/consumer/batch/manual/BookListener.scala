@@ -5,19 +5,22 @@ import io.micronaut.configuration.kafka.annotation.OffsetStrategy.DISABLED
 import io.micronaut.configuration.kafka.annotation.{KafkaListener, Topic}
 import io.micronaut.context.annotation.Requires
 import io.micronaut.kafka.docs.consumer.batch.Book
+import jakarta.inject.Singleton
 import org.apache.kafka.clients.consumer.{Consumer, ConsumerRecord, ConsumerRecords, OffsetAndMetadata}
 import org.apache.kafka.common.TopicPartition
 
+import java.util.List as JList
 import scala.jdk.CollectionConverters.*
 
 @Requires(property = "spec.name", value = "BatchManualAckSpec")
+@Singleton
 class BookListener:
 
   // tag::method[]
   @KafkaListener(offsetReset = EARLIEST, offsetStrategy = DISABLED, batch = true) // <1>
   @Topic(Array("all-the-books"))
-  def receive(records: List[ConsumerRecord[String, Book]], kafkaConsumer: Consumer[?, ?]): Unit = // <2>
-    for record <- records do // <3>
+  def receive(records: JList[ConsumerRecord[String, Book]], kafkaConsumer: Consumer[?, ?]): Unit = // <2>
+    for record <- records.asScala do // <3>
 
       // process the book
       val book = record.value
