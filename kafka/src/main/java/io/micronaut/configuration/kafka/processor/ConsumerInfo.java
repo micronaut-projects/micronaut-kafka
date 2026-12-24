@@ -273,8 +273,13 @@ final class ConsumerInfo {
     boolean returnsManyKafkaMessages(String topic) {
         return returnsManyKafkaMessagesCache.computeIfAbsent(methodForTopic(topic), executableMethod -> {
             final Argument<?> resultType = ListenerResultType.of(executableMethod.getReturnType());
-            return Iterable.class.isAssignableFrom(resultType.getType()) &&
-                resultType.getFirstTypeVariable().map(t -> t.getType().isAssignableFrom(KafkaMessage.class)).orElse(false);
+            if (!Iterable.class.isAssignableFrom(resultType.getType())) {
+                return false;
+            }
+            final Class<?> elementType = ListenerResultType.elementOf(resultType).getType();
+            // a class that says nothing of messages is sent as it is, but Iterable<Object> can be of messages
+            return elementType == KafkaMessage.class ||
+                resultType.getFirstTypeVariable().isPresent() && elementType.isAssignableFrom(KafkaMessage.class);
         });
     }
 

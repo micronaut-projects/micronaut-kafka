@@ -4,16 +4,23 @@ import io.micronaut.configuration.kafka.AbstractKafkaContainerSpec
 import io.micronaut.configuration.kafka.KafkaMessage
 import io.micronaut.configuration.kafka.exceptions.KafkaListenerException
 import io.micronaut.configuration.kafka.exceptions.KafkaListenerExceptionHandler
+import io.micronaut.configuration.kafka.serde.SerdeRegistry
 import io.micronaut.context.annotation.Requires
 import io.micronaut.messaging.annotation.SendTo
+import jakarta.inject.Singleton
 import org.apache.kafka.clients.admin.AdminClient
 import org.apache.kafka.clients.admin.AdminClientConfig
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.ConsumerRecords
 import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.serialization.Deserializer
+import org.apache.kafka.common.serialization.Serde
+import org.apache.kafka.common.serialization.Serdes
+import org.apache.kafka.common.serialization.Serializer
 
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 import static io.micronaut.configuration.kafka.annotation.ErrorStrategyValue.RETRY_ON_ERROR
@@ -25,7 +32,7 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
 
     private static final List<String> TOPICS = ["async-order", "async-batch", "async-retry", "async-failure", "async-forward",
                                                 "async-forward-many", "async-forward-batch", "async-forward-batch-messages", "sync-forward-batch-messages", "async-forwarded",
-                                                "async-forward-tagged", "async-forward-empty", "forward-once", "async-forwarded-too"]
+                                                "async-forward-tagged", "async-forward-empty", "async-forward-class", "forward-once", "forward-names", "async-forwarded-too"]
 
     @Override
     void afterKafkaStarted() {
@@ -127,6 +134,8 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         client.send("async-forward-tagged", "k", "none")
         client.send("async-forward-tagged", "k", "tagged")
         client.send("async-forward-empty", "k", "empty")
+        client.send("async-forward-class", "k", "class")
+        client.send("forward-names", "k", "name")
         client.send("forward-once", "k", "once")
         client.send("forward-once-values", "k", "value")
         client.send("async-forward-batch", "k", "batch")
@@ -136,10 +145,13 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
         then:
         conditions.eventually {
             // the body of a KafkaMessage is written as JSON
-            assert forwarded.received as Set == ["ONE", '"many-1"', '"many-2"', "BATCH", '"async-message"', '"sync-message"', '"tagged-1"', '"once-1"', "[]", '["value-1","value-2"]'] as Set
+            assert forwarded.received as Set == ["ONE", '"many-1"', '"many-2"', "BATCH", '"async-message"', '"sync-message"', '"tagged-1"', '"once-1"', "[]", '["value-1","value-2"]', '"class-1"', '"class-2"', "name-1|name-2"] as Set
             // an empty list of messages sends none, and what can be iterated once is sent to both topics
-            assert forwarded.received.size() == 11
+            assert forwarded.received.size() == 14
             assert forwarded.topicsOfOnce.sort(false) == ["async-forwarded", "async-forwarded-too"]
+            // each message has its own key
+            assert forwarded.keys['"class-1"'] == "k1"
+            assert forwarded.keys['"class-2"'] == "k2"
         }
     }
 
@@ -249,6 +261,22 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
             return future
         }
 
+        // the class says that it is a list of messages. The keys of messages are written as the key of the record is.
+        @Topic("async-forward-class")
+        @SendTo("async-forwarded")
+        CompletableFuture<Messages> messages(@KafkaKey String key, String value) {
+            Messages messages = new Messages()
+            (1..2).each { messages.add(KafkaMessage.Builder.<String, String> withBody(value + "-" + it).key("k" + it).build()) }
+            return CompletableFuture.completedFuture(messages)
+        }
+
+        // a class with a serializer of its own
+        @Topic("forward-names")
+        @SendTo("async-forwarded")
+        Iterable<Object> names(String value) {
+            return new Names([value + "-1", value + "-2"])
+        }
+
         @Topic("forward-once")
         @SendTo(["async-forwarded", "async-forwarded-too"])
         Iterable<KafkaMessage<String, String>> once(@KafkaKey String key, String value) {
@@ -267,6 +295,43 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
 
     // the type variable is not the type of the value
     static class TaggedFuture<Tag> extends CompletableFuture<List<KafkaMessage<String, String>>> {
+    }
+
+    static class Messages extends ArrayList<KafkaMessage<String, String>> {
+    }
+
+    static class Names implements Iterable<Object> {
+
+        private final List<Object> names
+
+        Names(List<Object> names) {
+            this.names = names
+        }
+
+        @Override
+        Iterator<Object> iterator() {
+            return names.iterator()
+        }
+    }
+
+    @Requires(property = "spec.name", value = "KafkaAsyncListenerSpec")
+    @Singleton
+    static class NamesSerdeRegistry implements SerdeRegistry {
+
+        @Override
+        <T> Serde<T> getSerde(Class<T> type) {
+            if (type != Names) {
+                return null
+            }
+            Serializer<Names> serializer = { String topic, Names names -> names.join("|").bytes } as Serializer<Names>
+            Deserializer<Names> deserializer = { String topic, byte[] data -> new Names(new String(data).split("[|]") as List) } as Deserializer<Names>
+            return Serdes.serdeFrom(serializer, deserializer) as Serde<T>
+        }
+
+        @Override
+        int getOrder() {
+            return HIGHEST_PRECEDENCE
+        }
     }
 
     static class NamesFuture extends CompletableFuture<List<String>> {
@@ -305,9 +370,11 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
 
         List<String> received = new CopyOnWriteArrayList<>()
         List<String> topicsOfOnce = new CopyOnWriteArrayList<>()
+        Map<String, String> keys = new ConcurrentHashMap<>()
 
         @Topic(["async-forwarded", "async-forwarded-too"])
         void receive(ConsumerRecord<String, String> record) {
+            keys.put(record.value(), record.key())
             received.add(record.value())
             if (record.value() == '"once-1"') {
                 topicsOfOnce.add(record.topic())

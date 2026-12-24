@@ -26,7 +26,6 @@ import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 /**
@@ -47,13 +46,27 @@ final class ListenerResultType {
      * {@link Object} if the return type doesn't tell.
      */
     static Argument<?> of(ReturnType<?> returnType) {
-        if (!returnType.isAsync()) {
-            return returnType.asArgument();
-        }
-        Class<?> type = returnType.getType();
-        Map<String, Argument<?>> variables = returnType.getTypeVariables();
-        while (type != CompletableFuture.class && type != CompletionStage.class) {
-            final Type supertype = stageSupertype(type);
+        return returnType.isAsync() ? variableOf(CompletionStage.class, returnType.asArgument()) : returnType.asArgument();
+    }
+
+    /**
+     * @param iterable The type of an {@link Iterable}
+     * @return The type of its elements. It is {@link Object} if the type doesn't tell.
+     */
+    static Argument<?> elementOf(Argument<?> iterable) {
+        return variableOf(Iterable.class, iterable);
+    }
+
+    /**
+     * @param declaring A type with one type variable
+     * @param subtype   A subtype of it
+     * @return What the subtype says of the type variable
+     */
+    private static Argument<?> variableOf(Class<?> declaring, Argument<?> subtype) {
+        Class<?> type = subtype.getType();
+        Map<String, Argument<?>> variables = subtype.getTypeVariables();
+        while (type != declaring) {
+            final Type supertype = supertype(type, declaring);
             if (supertype instanceof ParameterizedType parameterized) {
                 type = (Class<?>) parameterized.getRawType();
                 variables = typeVariables(parameterized, variables);
@@ -64,19 +77,19 @@ final class ListenerResultType {
                 return Argument.OBJECT_ARGUMENT;
             }
         }
-        final Argument<?> result = variables.get("T");
+        final Argument<?> result = variables.get(declaring.getTypeParameters()[0].getName());
         return result == null ? Argument.OBJECT_ARGUMENT : result;
     }
 
     @Nullable
-    private static Type stageSupertype(Class<?> type) {
+    private static Type supertype(Class<?> type, Class<?> declaring) {
         final Class<?> superclass = type.getSuperclass();
-        if (superclass != null && CompletionStage.class.isAssignableFrom(superclass)) {
+        if (superclass != null && declaring.isAssignableFrom(superclass)) {
             return type.getGenericSuperclass();
         }
         for (Type implemented : type.getGenericInterfaces()) {
             final Type raw = implemented instanceof ParameterizedType parameterized ? parameterized.getRawType() : implemented;
-            if (raw instanceof Class<?> known && CompletionStage.class.isAssignableFrom(known)) {
+            if (raw instanceof Class<?> known && declaring.isAssignableFrom(known)) {
                 return implemented;
             }
         }

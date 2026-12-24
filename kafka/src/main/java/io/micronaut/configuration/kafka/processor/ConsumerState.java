@@ -559,6 +559,12 @@ abstract class ConsumerState {
         if (value == null || info.sendToTopics(topic).isEmpty()) {
             return Flux.empty();
         }
+        final Outgoing outgoing;
+        try {
+            outgoing = outgoing(topic, value);
+        } catch (Exception e) {
+            return handleSendToError(topic, e, consumerRecords, consumerRecord);
+        }
         final Object key = consumerRecord.key();
         final Producer<?, ?> kafkaProducer;
         if (info.shouldSendOffsetsToTransaction) {
@@ -572,10 +578,10 @@ abstract class ConsumerState {
             kafkaProducer = kafkaConsumerProcessor.getProducer(
                 Optional.ofNullable(info.producerClientId).orElseGet(() -> clientKeyId(info.groupId)),
                 (Class<?>) (key != null ? key.getClass() : byte[].class),
-                value.getClass()
+                outgoing.value().getClass()
             );
         }
-        Flux<RecordMetadata> result = Flux.create(emitter -> sendToDestination(emitter, kafkaProducer, topic, key, value, consumerRecord, consumerRecords));
+        Flux<RecordMetadata> result = Flux.create(emitter -> sendToDestination(emitter, kafkaProducer, topic, key, outgoing, consumerRecord, consumerRecords));
         return result.onErrorResume(error -> handleSendToError(topic, error, consumerRecords, consumerRecord));
     }
 
@@ -584,7 +590,7 @@ abstract class ConsumerState {
         Producer<?, ?> kafkaProducer,
         String topic,
         Object key,
-        Object value,
+        Outgoing outgoing,
         ConsumerRecord<?, ?> consumerRecord,
         ConsumerRecords<?, ?> consumerRecords
     ) {
@@ -592,7 +598,7 @@ abstract class ConsumerState {
             if (info.shouldSendOffsetsToTransaction) {
                 beginTransaction(kafkaProducer);
             }
-            sendToDestination(kafkaProducer, new FluxCallback(emitter), topic, key, value, consumerRecord);
+            sendToDestination(kafkaProducer, new FluxCallback(emitter), topic, key, outgoing, consumerRecord);
             if (info.shouldSendOffsetsToTransaction) {
                 endTransaction(kafkaProducer, consumerRecords);
             }
@@ -606,37 +612,47 @@ abstract class ConsumerState {
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private void sendToDestination(Producer<?, ?> kafkaProducer, Callback callback, String topic, Object key, Object value, ConsumerRecord<?, ?> consumerRecord) {
-        Object payload = value;
-        List<Object> messages = null;
-        // the messages that a batch listener returns arrive here one by one
-        if (!info.isBatch && value instanceof Iterable<?> values && info.returnsManyKafkaMessages(topic)) {
-            // it is read once, as it can be an iterable that allows no more
-            final List<Object> read = new ArrayList<>();
-            values.forEach(read::add);
-            if (read.stream().allMatch(KafkaMessage.class::isInstance)) {
-                messages = read;
-            } else if (!(value instanceof Collection<?>)) {
-                // the declared type can be an iterable of objects, and none of them may be lost
-                payload = read;
-            }
-        }
+    private void sendToDestination(Producer<?, ?> kafkaProducer, Callback callback, String topic, Object key, Outgoing outgoing, ConsumerRecord<?, ?> consumerRecord) {
         for (String destinationTopic : info.sendToTopics(topic)) {
-            if (messages != null) {
-                for (Object message : messages) {
+            if (outgoing.messages() != null) {
+                for (Object message : outgoing.messages()) {
                     final ProducerRecord producerRecord = createFromMessage(destinationTopic, (KafkaMessage) message);
                     kafkaProducer.send(producerRecord, callback);
                 }
             } else {
                 final ProducerRecord producerRecord;
-                if (payload instanceof KafkaMessage message) {
+                if (outgoing.value() instanceof KafkaMessage message) {
                     producerRecord = createFromMessage(destinationTopic, message);
                 } else {
-                    producerRecord = new ProducerRecord(destinationTopic, null, key, payload, consumerRecord.headers());
+                    producerRecord = new ProducerRecord(destinationTopic, null, key, outgoing.value(), consumerRecord.headers());
                 }
                 LOG.trace("Sending record: {} for producer: {} {}", producerRecord, kafkaProducer, info.producerTransactionalId);
                 kafkaProducer.send(producerRecord, callback);
             }
+        }
+    }
+
+    private Outgoing outgoing(String topic, Object value) {
+        // the messages that a batch listener returns arrive here one by one
+        if (info.isBatch || !(value instanceof Iterable<?> values) || !info.returnsManyKafkaMessages(topic)) {
+            return new Outgoing(value, null);
+        }
+        // it is read once, as it can be an iterable that allows no more
+        final List<Object> read = new ArrayList<>();
+        values.forEach(read::add);
+        if (read.stream().allMatch(KafkaMessage.class::isInstance)) {
+            return new Outgoing(value, read);
+        }
+        // the declared type can be an iterable of objects, which its serializer reads again, and none may be lost
+        return new Outgoing(value instanceof Collection<?> || canBeReadAgain(values) ? value : read, null);
+    }
+
+    private static boolean canBeReadAgain(Iterable<?> values) {
+        try {
+            return values.iterator().hasNext();
+        } catch (RuntimeException e) {
+            // such as that of a stream
+            return false;
         }
     }
 
@@ -1001,5 +1017,14 @@ abstract class ConsumerState {
         return headers.entrySet().stream()
             .map(e -> new RecordHeader(e.getKey(), e.getValue().toString().getBytes(StandardCharsets.UTF_8)))
             .toList();
+    }
+
+    /**
+     * What is sent to the destinations of a listener.
+     *
+     * @param value    The value that the listener returned, or what was read of it if it can be read once
+     * @param messages The messages, if it is an iterable of them
+     */
+    private record Outgoing(Object value, @Nullable List<Object> messages) {
     }
 }
