@@ -69,9 +69,7 @@ class TransactionalProducerTest {
     @Test
     void testFailedCommitRetiresTheProducer() {
         producer.send("first");
-        List<KafkaException> failures = List.of(
-            new KafkaException("commit failed"), new TimeoutException("commit timed out"), new InterruptException("commit interrupted"));
-        assertTrue(Thread.interrupted());
+        List<KafkaException> failures = List.of(new KafkaException("commit failed"), new TimeoutException("commit timed out"));
 
         for (int i = 0; i < failures.size(); i++) {
             created.get(i).commitTransactionException = failures.get(i);
@@ -83,6 +81,24 @@ class TransactionalProducerTest {
             producer.send("next");
             assertEquals(List.of("next"), committed(i + 1));
         }
+    }
+
+    @Test
+    void testInterruptedCommitRetiresTheProducer() {
+        producer.send("first");
+        InterruptException failure = new InterruptException("commit interrupted"); // interrupts this thread
+        created.get(0).commitTransactionException = failure;
+
+        try {
+            assertSame(failure, assertThrows(InterruptException.class, () -> producer.send("lost")));
+        } finally {
+            assertTrue(Thread.interrupted());
+        }
+        assertFalse(created.get(0).transactionAborted());
+        assertTrue(created.get(0).closed());
+
+        producer.send("second");
+        assertEquals(List.of("second"), committed(1));
     }
 
     @Test

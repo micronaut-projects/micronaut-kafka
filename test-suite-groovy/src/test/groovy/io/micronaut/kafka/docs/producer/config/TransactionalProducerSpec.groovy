@@ -67,7 +67,6 @@ class TransactionalProducerSpec extends Specification {
 
     void "a failed commit retires the producer"() {
         given:
-        Thread.interrupted() // creating an InterruptException interrupts the thread
         producer.send('first')
         created[0].commitTransactionException = failure
 
@@ -87,7 +86,35 @@ class TransactionalProducerSpec extends Specification {
         created[1].history()*.value() == ['second']
 
         where:
-        failure << [new KafkaException('commit failed'), new TimeoutException('commit timed out'), new InterruptException('commit interrupted')]
+        failure << [new KafkaException('commit failed'), new TimeoutException('commit timed out')]
+    }
+
+    void "an interrupted commit retires the producer"() {
+        given:
+        producer.send('first')
+        def failure = new InterruptException('commit interrupted') // interrupts this thread
+        created[0].commitTransactionException = failure
+
+        when:
+        def interrupted = false
+        try {
+            producer.send('lost')
+        } finally {
+            interrupted = Thread.interrupted()
+        }
+
+        then:
+        def e = thrown(InterruptException)
+        e.is(failure)
+        interrupted
+        !created[0].transactionAborted()
+        created[0].closed()
+
+        when:
+        producer.send('second')
+
+        then:
+        created[1].history()*.value() == ['second']
     }
 
     void "a failed close does not hide the failed commit"() {
