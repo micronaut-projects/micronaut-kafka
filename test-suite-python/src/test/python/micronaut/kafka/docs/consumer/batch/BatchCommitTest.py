@@ -3,11 +3,13 @@ from time import sleep
 from typing import Annotated, Callable
 
 from jakarta.inject import Inject
+from java.util import HashMap
 from java.util.concurrent import ExecutionException
 from micronaut.configuration.kafka.annotation import KafkaClient, KafkaPartition, Topic
 from micronaut.context.annotation import Property, Requires
 from micronaut.test.extensions.junit5.annotation import MicronautTest
-from org.apache.kafka.clients.admin import AdminClient, NewPartitions, NewTopic
+from org.apache.kafka.clients.admin import AdminClient, NewPartitions, NewTopic, OffsetSpec
+from org.apache.kafka.common import TopicPartition
 from org.apache.kafka.common.errors import TopicExistsException
 from org.junit.jupiter.api import Test
 
@@ -45,7 +47,8 @@ class BatchCommitTest:
         for partition in range(LISTENERS):
             self.client.send(partition, Book("The Stand"))
 
-        self.wait_until(lambda: self.committed_partitions() == LISTENERS)
+        sent = self.sent_offsets()
+        self.wait_until(lambda: self.committed_offsets() == sent)
 
     def create_partitions(self) -> None:
         try:
@@ -54,7 +57,9 @@ class BatchCommitTest:
             if not isinstance(e.getCause(), TopicExistsException):
                 raise
             # a listener has already created the topic
-            self.admin.createPartitions({TOPIC: NewPartitions.increaseTo(LISTENERS)}).all().get()
+            topic = self.admin.describeTopics([TOPIC]).allTopicNames().get().get(TOPIC)
+            if topic.partitions().size() < LISTENERS:
+                self.admin.createPartitions({TOPIC: NewPartitions.increaseTo(LISTENERS)}).all().get()
 
     def assigned_listeners(self) -> int:
         try:
@@ -64,9 +69,17 @@ class BatchCommitTest:
         owned = [[partition.topic() for partition in member.assignment().topicPartitions()] for member in group.members()]
         return owned.count([TOPIC])
 
-    def committed_partitions(self) -> int:
+    def sent_offsets(self) -> dict[int, int]:
+        latest = HashMap()
+        for partition in range(LISTENERS):
+            latest.put(TopicPartition(TOPIC, partition), OffsetSpec.latest())
+        offsets = self.admin.listOffsets(latest).all().get()
+        return {entry.getKey().partition(): entry.getValue().offset() for entry in offsets.entrySet()}
+
+    def committed_offsets(self) -> dict[int, int]:
         offsets = self.admin.listConsumerGroupOffsets(GROUP).partitionsToOffsetAndMetadata().get()
-        return sum(1 for entry in offsets.entrySet() if entry.getKey().topic() == TOPIC and entry.getValue().offset() > 0)
+        return {entry.getKey().partition(): entry.getValue().offset()
+                for entry in offsets.entrySet() if entry.getKey().topic() == TOPIC}
 
     @staticmethod
     def wait_until(condition: Callable[[], bool]) -> None:

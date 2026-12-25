@@ -12,6 +12,8 @@ import jakarta.inject.Inject
 import org.apache.kafka.clients.admin.AdminClient
 import org.apache.kafka.clients.admin.NewPartitions
 import org.apache.kafka.clients.admin.NewTopic
+import org.apache.kafka.clients.admin.OffsetSpec
+import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.TopicExistsException
 import spock.lang.Specification
 import spock.util.concurrent.PollingConditions
@@ -55,10 +57,11 @@ class BatchCommitSpec extends Specification implements TestPropertyProvider {
 
         when:
         LISTENERS.times { client.send(it, new Book(title: 'The Stand')) }
+        def sent = sentOffsets()
 
         then:
         conditions.eventually {
-            assert committedPartitions() == LISTENERS
+            assert committedOffsets() == sent
         }
     }
 
@@ -70,7 +73,9 @@ class BatchCommitSpec extends Specification implements TestPropertyProvider {
                 throw e
             }
             // a listener has already created the topic
-            admin.createPartitions([(TOPIC): NewPartitions.increaseTo(LISTENERS)]).all().get()
+            if (admin.describeTopics([TOPIC]).allTopicNames().get()[TOPIC].partitions().size() < LISTENERS) {
+                admin.createPartitions([(TOPIC): NewPartitions.increaseTo(LISTENERS)]).all().get()
+            }
         }
     }
 
@@ -79,9 +84,15 @@ class BatchCommitSpec extends Specification implements TestPropertyProvider {
             .count { it.assignment().topicPartitions()*.topic() == [TOPIC] }
     }
 
-    private int committedPartitions() {
+    private Map<TopicPartition, Long> sentOffsets() {
+        def latest = (0..<LISTENERS).collectEntries { [new TopicPartition(TOPIC, it), OffsetSpec.latest()] }
+        admin.listOffsets(latest).all().get().collectEntries { partition, info -> [partition, info.offset()] }
+    }
+
+    private Map<TopicPartition, Long> committedOffsets() {
         admin.listConsumerGroupOffsets(GROUP).partitionsToOffsetAndMetadata().get()
-            .count { partition, offset -> partition.topic() == TOPIC && offset.offset() > 0 }
+            .findAll { partition, offset -> partition.topic() == TOPIC }
+            .collectEntries { partition, offset -> [partition, offset.offset()] }
     }
 
     @Requires(property = 'spec.name', value = 'BatchManualAckSpec')

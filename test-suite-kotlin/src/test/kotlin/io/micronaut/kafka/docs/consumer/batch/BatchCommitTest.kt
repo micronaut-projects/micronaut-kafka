@@ -11,6 +11,8 @@ import io.micronaut.testcontainers.kafka.Kafka
 import org.apache.kafka.clients.admin.AdminClient
 import org.apache.kafka.clients.admin.NewPartitions
 import org.apache.kafka.clients.admin.NewTopic
+import org.apache.kafka.clients.admin.OffsetSpec
+import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.TopicExistsException
 import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.Test
@@ -44,7 +46,8 @@ class BatchCommitTest : TestPropertyProvider {
             client.send(partition, Book("The Stand"))
         }
 
-        await().atMost(30, SECONDS).until { committedPartitions(admin) == LISTENERS }
+        val sent = sentOffsets(admin)
+        await().atMost(30, SECONDS).until { committedOffsets(admin) == sent }
     }
 
     private fun createPartitions(admin: AdminClient) {
@@ -55,7 +58,9 @@ class BatchCommitTest : TestPropertyProvider {
                 throw e
             }
             // a listener has already created the topic
-            admin.createPartitions(mapOf(TOPIC to NewPartitions.increaseTo(LISTENERS))).all().get()
+            if (admin.describeTopics(listOf(TOPIC)).allTopicNames().get().getValue(TOPIC).partitions().size < LISTENERS) {
+                admin.createPartitions(mapOf(TOPIC to NewPartitions.increaseTo(LISTENERS))).all().get()
+            }
         }
     }
 
@@ -63,9 +68,14 @@ class BatchCommitTest : TestPropertyProvider {
         admin.describeConsumerGroups(listOf(GROUP)).all().get().getValue(GROUP).members()
             .count { it.assignment().topicPartitions().singleOrNull()?.topic() == TOPIC }
 
-    private fun committedPartitions(admin: AdminClient): Int =
+    private fun sentOffsets(admin: AdminClient): Map<TopicPartition, Long> =
+        admin.listOffsets((0 until LISTENERS).associate { TopicPartition(TOPIC, it) to OffsetSpec.latest() }).all().get()
+            .mapValues { it.value.offset() }
+
+    private fun committedOffsets(admin: AdminClient): Map<TopicPartition, Long> =
         admin.listConsumerGroupOffsets(GROUP).partitionsToOffsetAndMetadata().get()
-            .count { (partition, offset) -> partition.topic() == TOPIC && offset.offset() > 0 }
+            .filterKeys { it.topic() == TOPIC }
+            .mapValues { it.value.offset() }
 
     @Requires(property = "spec.name", value = "BatchManualAckSpec")
     @KafkaClient

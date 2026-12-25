@@ -11,6 +11,8 @@ import io.micronaut.testcontainers.kafka.Kafka;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -18,6 +20,8 @@ import org.junit.jupiter.api.TestInstance;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.awaitility.Awaitility.await;
@@ -51,7 +55,8 @@ class BatchCommitTest implements TestPropertyProvider {
             client.send(partition, new Book("The Stand"));
         }
 
-        await().atMost(30, SECONDS).until(() -> committedPartitions(admin) == LISTENERS);
+        Map<TopicPartition, Long> sent = sentOffsets(admin);
+        await().atMost(30, SECONDS).until(() -> sent.equals(committedOffsets(admin)));
     }
 
     private static void createPartitions(AdminClient admin) throws Exception {
@@ -62,7 +67,9 @@ class BatchCommitTest implements TestPropertyProvider {
                 throw e;
             }
             // a listener has already created the topic
-            admin.createPartitions(Map.of(TOPIC, NewPartitions.increaseTo(LISTENERS))).all().get();
+            if (admin.describeTopics(List.of(TOPIC)).allTopicNames().get().get(TOPIC).partitions().size() < LISTENERS) {
+                admin.createPartitions(Map.of(TOPIC, NewPartitions.increaseTo(LISTENERS))).all().get();
+            }
         }
     }
 
@@ -73,10 +80,17 @@ class BatchCommitTest implements TestPropertyProvider {
             .count();
     }
 
-    private static long committedPartitions(AdminClient admin) throws Exception {
+    private static Map<TopicPartition, Long> sentOffsets(AdminClient admin) throws Exception {
+        Map<TopicPartition, OffsetSpec> latest = IntStream.range(0, LISTENERS).boxed()
+            .collect(Collectors.toMap(partition -> new TopicPartition(TOPIC, partition), partition -> OffsetSpec.latest()));
+        return admin.listOffsets(latest).all().get().entrySet().stream()
+            .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().offset()));
+    }
+
+    private static Map<TopicPartition, Long> committedOffsets(AdminClient admin) throws Exception {
         return admin.listConsumerGroupOffsets(GROUP).partitionsToOffsetAndMetadata().get().entrySet().stream()
-            .filter(entry -> entry.getKey().topic().equals(TOPIC) && entry.getValue().offset() > 0)
-            .count();
+            .filter(entry -> entry.getKey().topic().equals(TOPIC))
+            .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().offset()));
     }
 
     @Requires(property = "spec.name", value = "BatchManualAckSpec")

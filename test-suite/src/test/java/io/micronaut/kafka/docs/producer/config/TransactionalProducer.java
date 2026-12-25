@@ -5,6 +5,10 @@ import io.micronaut.context.annotation.Requires;
 import jakarta.inject.Singleton;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.errors.InterruptException;
+import org.apache.kafka.common.errors.TimeoutException;
+
+import java.time.Duration;
 
 @Requires(property = "spec.name", value = "TransactionalProducerTest")
 // tag::clazz[]
@@ -17,18 +21,29 @@ public class TransactionalProducer {
         this.producer = producer; // <1>
     }
 
-    public void send(String message) {
+    public synchronized void send(String message) {
         producer.beginTransaction(); // <2>
         try {
             producer.send(new ProducerRecord<>("messages", message));
-            producer.commitTransaction(); // <3>
+            commit(); // <3>
+        } catch (TimeoutException | InterruptException e) {
+            producer.close(Duration.ZERO); // <4>
+            throw e;
         } catch (Exception e) {
             try {
-                producer.abortTransaction(); // <4>
+                producer.abortTransaction(); // <5>
             } catch (Exception abortFailure) {
                 e.addSuppressed(abortFailure);
             }
             throw e;
+        }
+    }
+
+    private void commit() {
+        try {
+            producer.commitTransaction();
+        } catch (TimeoutException ignored) {
+            producer.commitTransaction();
         }
     }
 }

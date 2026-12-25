@@ -2,10 +2,28 @@ from micronaut.context.annotation import Property
 from micronaut.test.extensions.junit5.annotation import MicronautTest
 from org.apache.kafka.clients.producer import MockProducer
 from org.apache.kafka.common import KafkaException
+from org.apache.kafka.common.errors import TimeoutException
 from org.apache.kafka.common.serialization import StringSerializer
 from org.junit.jupiter.api import Test
 
 from .TransactionalProducer import TransactionalProducer
+
+
+# The first commit times out.
+class SlowProducer:
+
+    def __init__(self, producer):
+        self.producer = producer
+        self.timed_out = False
+
+    def __getattr__(self, name):
+        return getattr(self.producer, name)
+
+    def commitTransaction(self) -> None:
+        if not self.timed_out:
+            self.timed_out = True
+            raise TimeoutException("commit timed out")
+        self.producer.commitTransaction()
 
 
 @MicronautTest
@@ -49,6 +67,30 @@ class TransactionalProducerTest:
             message = e.getMessage()
 
         assert message == "commit failed"
+
+    @Test
+    def test_commit_is_tried_again_after_a_timeout(self):
+        kafka = SlowProducer(self.create_kafka_producer())
+
+        TransactionalProducer(kafka).send("hello")
+
+        assert kafka.transactionCommitted()
+        assert not kafka.closed()
+
+    @Test
+    def test_unknown_commit_is_not_aborted(self):
+        kafka = self.create_kafka_producer()
+        kafka.commitTransactionException = TimeoutException("commit timed out")
+
+        message = None
+        try:
+            TransactionalProducer(kafka).send("hello")
+        except TimeoutException as e:
+            message = e.getMessage()
+
+        assert message == "commit timed out"
+        assert not kafka.transactionAborted()
+        assert kafka.closed()
 
     @staticmethod
     def create_kafka_producer() -> MockProducer:

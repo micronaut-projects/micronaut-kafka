@@ -5,6 +5,9 @@ import io.micronaut.context.annotation.Requires
 import jakarta.inject.Singleton
 import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.clients.producer.ProducerRecord
+import org.apache.kafka.common.errors.InterruptException
+import org.apache.kafka.common.errors.TimeoutException
+import java.time.Duration
 
 @Requires(property = "spec.name", value = "TransactionalProducerTest")
 // tag::clazz[]
@@ -13,18 +16,31 @@ class TransactionalProducer(
     @KafkaClient(id = "my-client", transactionalId = "my-tx-id") private val producer: Producer<String, String> // <1>
 ) {
 
+    @Synchronized
     fun send(message: String) {
         producer.beginTransaction() // <2>
         try {
             producer.send(ProducerRecord("messages", message))
-            producer.commitTransaction() // <3>
+            commit() // <3>
         } catch (e: Exception) {
+            if (e is TimeoutException || e is InterruptException) {
+                producer.close(Duration.ZERO) // <4>
+                throw e
+            }
             try {
-                producer.abortTransaction() // <4>
+                producer.abortTransaction() // <5>
             } catch (abortFailure: Exception) {
                 e.addSuppressed(abortFailure)
             }
             throw e
+        }
+    }
+
+    private fun commit() {
+        try {
+            producer.commitTransaction()
+        } catch (e: TimeoutException) {
+            producer.commitTransaction()
         }
     }
 }

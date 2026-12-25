@@ -2,11 +2,14 @@ package io.micronaut.kafka.docs.producer.config;
 
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.errors.InterruptException;
+import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -49,5 +52,47 @@ class TransactionalProducerTest {
 
         assertSame(failure, assertThrows(KafkaException.class, () -> producer.send("hello")));
         assertSame(abortFailure, failure.getSuppressed()[0]);
+    }
+
+    @Test
+    void testCommitIsTriedAgainAfterATimeout() {
+        MockProducer<String, String> slowKafka = new MockProducer<>(true, null, new StringSerializer(), new StringSerializer()) {
+            private boolean timedOut;
+
+            @Override
+            public void commitTransaction() {
+                if (!timedOut) {
+                    timedOut = true;
+                    throw new TimeoutException("commit timed out");
+                }
+                super.commitTransaction();
+            }
+        };
+        slowKafka.initTransactions();
+
+        new TransactionalProducer(slowKafka).send("hello");
+
+        assertTrue(slowKafka.transactionCommitted());
+        assertFalse(slowKafka.closed());
+    }
+
+    @Test
+    void testUnknownCommitIsNotAborted() {
+        TimeoutException failure = new TimeoutException("commit timed out");
+        kafka.commitTransactionException = failure;
+
+        assertSame(failure, assertThrows(TimeoutException.class, () -> producer.send("hello")));
+        assertFalse(kafka.transactionAborted());
+        assertTrue(kafka.closed());
+    }
+
+    @Test
+    void testInterruptedCommitIsNotAborted() {
+        kafka.commitTransactionException = new InterruptException("commit interrupted");
+
+        assertThrows(InterruptException.class, () -> producer.send("hello"));
+        assertTrue(Thread.interrupted());
+        assertFalse(kafka.transactionAborted());
+        assertTrue(kafka.closed());
     }
 }

@@ -2,6 +2,8 @@ package io.micronaut.kafka.docs.producer.config
 
 import org.apache.kafka.clients.producer.MockProducer
 import org.apache.kafka.common.KafkaException
+import org.apache.kafka.common.errors.InterruptException
+import org.apache.kafka.common.errors.TimeoutException
 import org.apache.kafka.common.serialization.StringSerializer
 import spock.lang.Specification
 
@@ -52,5 +54,55 @@ class TransactionalProducerSpec extends Specification {
         def e = thrown(KafkaException)
         e.is(failure)
         e.suppressed[0].is(abortFailure)
+    }
+
+    void "the commit is tried again after a timeout"() {
+        given:
+        def slowKafka = new SlowProducer()
+        slowKafka.initTransactions()
+
+        when:
+        new TransactionalProducer(slowKafka).send('hello')
+
+        then:
+        slowKafka.transactionCommitted()
+        !slowKafka.closed()
+    }
+
+    void "a transaction is not aborted when the outcome of the commit is unknown"() {
+        given:
+        kafka.commitTransactionException = failure
+
+        when:
+        producer.send('hello')
+
+        then:
+        def e = thrown(KafkaException)
+        e.is(failure)
+        !kafka.transactionAborted()
+        kafka.closed()
+
+        cleanup:
+        Thread.interrupted()
+
+        where:
+        failure << [new TimeoutException('commit timed out'), new InterruptException('commit interrupted')]
+    }
+
+    static class SlowProducer extends MockProducer<String, String> {
+        private boolean timedOut
+
+        SlowProducer() {
+            super(true, null, new StringSerializer(), new StringSerializer())
+        }
+
+        @Override
+        void commitTransaction() {
+            if (!timedOut) {
+                timedOut = true
+                throw new TimeoutException('commit timed out')
+            }
+            super.commitTransaction()
+        }
     }
 }
