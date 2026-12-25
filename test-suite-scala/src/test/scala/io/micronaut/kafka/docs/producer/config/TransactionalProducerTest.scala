@@ -52,9 +52,7 @@ class TransactionalProducerTest:
   @Test
   def testFailedCommitRetiresTheProducer(): Unit =
     producer.send("first")
-    val failures = List(
-      KafkaException("commit failed"), TimeoutException("commit timed out"), InterruptException("commit interrupted"))
-    assertTrue(Thread.interrupted())
+    val failures = List(KafkaException("commit failed"), TimeoutException("commit timed out"))
 
     for (failure, i) <- failures.zipWithIndex do
       created(i).commitTransactionException = failure
@@ -65,6 +63,20 @@ class TransactionalProducerTest:
 
       producer.send("next")
       assertEquals(List("next"), committed(i + 1))
+
+  @Test
+  def testInterruptedCommitRetiresTheProducer(): Unit =
+    producer.send("first")
+    val failure = InterruptException("commit interrupted") // interrupts this thread
+    created(0).commitTransactionException = failure
+
+    try assertSame(failure, assertThrows(classOf[InterruptException], () => producer.send("lost")))
+    finally assertTrue(Thread.interrupted())
+    assertFalse(created(0).transactionAborted)
+    assertTrue(created(0).closed)
+
+    producer.send("second")
+    assertEquals(List("second"), committed(1))
 
   @Test
   def testFailedCloseDoesNotHideTheFailedCommit(): Unit =
