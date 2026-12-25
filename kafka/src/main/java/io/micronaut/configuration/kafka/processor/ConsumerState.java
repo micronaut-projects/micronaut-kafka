@@ -1028,11 +1028,11 @@ abstract class ConsumerState {
     private record Outgoing(Object value, @Nullable List<Object> messages) {
 
         /**
-         * @return The type to find the serializer by. Messages are sent one by one, for which that of the iterable that
-         * they are in is of no use.
+         * @return The type to find the serializer by. What is written of a message is its body, which can be of any type:
+         * a serializer of the messages, or of the iterable they are in, is of no use for it.
          */
         Class<?> type() {
-            return messages != null ? KafkaMessage.class : value.getClass();
+            return messages != null || value instanceof KafkaMessage ? Object.class : value.getClass();
         }
     }
 }
