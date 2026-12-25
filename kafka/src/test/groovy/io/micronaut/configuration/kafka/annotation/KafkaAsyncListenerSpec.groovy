@@ -32,7 +32,7 @@ class KafkaAsyncListenerSpec extends AbstractKafkaContainerSpec {
 
     private static final List<String> TOPICS = ["async-order", "async-batch", "async-retry", "async-failure", "async-forward",
                                                 "async-forward-many", "async-forward-batch", "async-forward-batch-messages", "sync-forward-batch-messages", "async-forwarded",
-                                                "async-forward-tagged", "async-forward-empty", "async-forward-class", "forward-once", "forward-names", "async-forwarded-too"]
+                                                "async-forward-tagged", "async-forward-empty", "async-forward-class", "forward-once", "forward-once-values", "forward-names", "async-forwarded-too"]
 
     @Override
     void afterKafkaStarted() {
