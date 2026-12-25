@@ -13,7 +13,7 @@ class MyTopicFactory {
 
   @Bean
   def options(): CreateTopicsOptions =
-    CreateTopicsOptions().timeoutMs(5000).validateOnly(true).retryOnQuotaViolation(false)
+    CreateTopicsOptions().timeoutMs(5000).retryOnQuotaViolation(false)
 
   @Bean
   def topic1(): NewTopic = NewTopic("my-new-topic-1", 1, 1.toShort)

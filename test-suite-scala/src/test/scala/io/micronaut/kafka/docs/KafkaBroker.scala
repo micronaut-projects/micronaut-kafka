@@ -49,6 +49,12 @@ object KafkaBroker:
       records.toList
     }
 
+  /** How many partitions a topic has on the broker. */
+  def partitions(topic: String): Int =
+    Using.resource(AdminClient.create(bootstrap.asJava)) { admin =>
+      admin.describeTopics(java.util.List.of(topic)).allTopicNames().get.get(topic).partitions.size
+    }
+
   /** How many consumers of a group have at least one partition of the topic. */
   def assignedMembers(group: String, topic: String): Int =
     Using.resource(AdminClient.create(bootstrap.asJava)) { admin =>

@@ -14,9 +14,9 @@ import scala.jdk.CollectionConverters.*
 // tag::clazz[]
 @KafkaListener(batch = true) // <1>
 class BookListener {
-// end::clazz[]
 
   private val log = LoggerFactory.getLogger(classOf[BookListener])
+// end::clazz[]
 
   // tag::method[]
   @Topic(Array("all-the-books"))
