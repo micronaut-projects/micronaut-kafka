@@ -14,12 +14,17 @@ class TransactionalProducer(
 ) {
 
     fun send(message: String) {
+        producer.beginTransaction() // <2>
         try {
-            producer.beginTransaction() // <2>
             producer.send(ProducerRecord("messages", message))
             producer.commitTransaction() // <3>
         } catch (e: Exception) {
-            producer.abortTransaction() // <4>
+            try {
+                producer.abortTransaction() // <4>
+            } catch (abortFailure: Exception) {
+                e.addSuppressed(abortFailure)
+            }
+            throw e
         }
     }
 }

@@ -13,7 +13,7 @@ snippet::io.micronaut.kafka.docs.producer.config.TransactionalProducer[tags = 'c
 <1> The injected `Producer` is already initialized for transactions, so `initTransactions()` must not be called again
 <2> Every `send` operation is wrapped in a transaction
 <3> The transaction is committed once the records are sent
-<4> The transaction is aborted if sending fails
+<4> The transaction is aborted if sending or committing fails. The exception is thrown again, so that the caller knows that the transaction was not confirmed
 
 [NOTE]
 ====

@@ -30,6 +30,7 @@ tasks.withType<Test>().configureEach {
 dependencies {
     kaptTest(platform(mn.micronaut.core.bom))
     kaptTest(mn.micronaut.inject.java)
+    kaptTest(mnSerde.micronaut.serde.processor)
     testImplementation(mnTest.micronaut.test.junit5)
     testImplementation(mn.kotlinx.coroutines.core)
     testImplementation(mnTest.junit.platform.launcher)

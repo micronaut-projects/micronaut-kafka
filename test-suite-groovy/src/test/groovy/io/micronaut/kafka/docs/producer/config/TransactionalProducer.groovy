@@ -18,12 +18,17 @@ class TransactionalProducer {
     }
 
     void send(String message) {
+        producer.beginTransaction() // <2>
         try {
-            producer.beginTransaction() // <2>
             producer.send(new ProducerRecord<>("messages", message))
             producer.commitTransaction() // <3>
         } catch (Exception e) {
-            producer.abortTransaction() // <4>
+            try {
+                producer.abortTransaction() // <4>
+            } catch (Exception abortFailure) {
+                e.addSuppressed(abortFailure)
+            }
+            throw e
         }
     }
 }
