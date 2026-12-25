@@ -45,6 +45,7 @@ final class ListenerResultType {
      * @return The type of its result, which for an asynchronous one is what the stage completes with. It is
      * {@link Object} if the return type doesn't tell.
      */
+    @SuppressWarnings("java:S1452")
     static Argument<?> of(ReturnType<?> returnType) {
         return returnType.isAsync() ? variableOf(CompletionStage.class, returnType.asArgument()) : returnType.asArgument();
     }
@@ -53,6 +54,7 @@ final class ListenerResultType {
      * @param iterable The type of an {@link Iterable}
      * @return The type of its elements. It is {@link Object} if the type doesn't tell.
      */
+    @SuppressWarnings("java:S1452")
     static Argument<?> elementOf(Argument<?> iterable) {
         return variableOf(Iterable.class, iterable);
     }

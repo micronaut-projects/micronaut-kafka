@@ -40,6 +40,7 @@ final class ListenerResults {
      * @param result The value that the listener returned
      * @return What its stage completed with, or the value itself if it is not a stage
      */
+    @SuppressWarnings("java:S2142") // the constructor of InterruptException interrupts the thread again
     static @Nullable Object await(@Nullable Object result) {
         if (!(result instanceof CompletionStage<?> stage)) {
             return result;
