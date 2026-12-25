@@ -1,0 +1,28 @@
+plugins {
+    id 'io.micronaut.internal.build.kafka-testsuite'
+    id 'io.micronaut.build.internal.scala'
+}
+
+// The examples of the guide, in Scala. The Scala plugin adds the compiler plugin, the Scala library and
+// micronaut-runtime-scala, in the versions of the catalog.
+dependencies {
+    testScalaAnnotationProcessor mnSerde.micronaut.serde.processor
+
+    testImplementation mnLogging.logback.classic
+    testImplementation mnTest.micronaut.test.junit5
+    testImplementation platform(mnTest.boms.testcontainers)
+    testImplementation libs.testcontainers.kafka
+    testImplementation projects.testSuiteKafkaUtils
+}
+
+// RuntimeBootstrapServers is an example that would point every other test at localhost:9092
+def filteredTestRuntimeOutput = tasks.register('filteredTestRuntimeOutput', Sync) {
+    from(sourceSets.test.output)
+    into(layout.buildDirectory.dir('filtered-test-runtime/test'))
+    exclude('META-INF/micronaut/io.micronaut.context.ApplicationContextConfigurer')
+    exclude('META-INF/micronaut/io.micronaut.context.ApplicationContextConfigurer/**')
+}
+
+tasks.withType(Test).configureEach {
+    classpath = files(filteredTestRuntimeOutput) + (classpath - sourceSets.test.output)
+}

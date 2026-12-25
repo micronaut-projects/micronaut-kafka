@@ -18,7 +18,10 @@ micronaut-cache = "6.2.0"
 micronaut-micrometer = "6.2.0"
 micronaut-reactor = "4.3.0"
 micronaut-serde = "3.2.6"
+micronaut-scala = "1.0.0-M4"
 micronaut-tracing = "8.4.0"
+# The Micronaut compiler plugin is published once per full Scala version, so this has to be a version it supports
+scala = "3.9.0"
 
 [libraries]
 # Core
