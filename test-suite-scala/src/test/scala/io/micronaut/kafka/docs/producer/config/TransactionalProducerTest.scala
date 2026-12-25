@@ -1,105 +1,104 @@
 package io.micronaut.kafka.docs.producer.config
 
-import org.apache.kafka.clients.producer.MockProducer
+import io.micronaut.configuration.kafka.{DefaultProducerFactory, ProducerFactory, TransactionalProducerRegistry}
+import io.micronaut.context.ApplicationContext
+import io.micronaut.context.annotation.{Replaces, Requires}
+import io.micronaut.core.`type`.Argument
+import jakarta.inject.Singleton
+import org.apache.kafka.clients.producer.{MockProducer, Producer}
 import org.apache.kafka.common.KafkaException
-import org.apache.kafka.common.errors.{InterruptException, TimeoutException}
-import org.apache.kafka.common.serialization.StringSerializer
+import org.apache.kafka.common.errors.{InterruptException, ProducerFencedException, TimeoutException}
+import org.apache.kafka.common.serialization.{Serializer, StringSerializer}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertSame, assertThrows, assertTrue}
-import org.junit.jupiter.api.{BeforeEach, Test}
+import org.junit.jupiter.api.{AfterEach, Test}
+
+import java.util.Properties
+import scala.collection.mutable.ListBuffer
+import scala.jdk.CollectionConverters.*
 
 class TransactionalProducerTest:
 
-  private val kafka = MockProducer[String, String](true, null, StringSerializer(), StringSerializer())
-  private val producer = TransactionalProducer(kafka)
+  private val context = ApplicationContext.run(java.util.Map.of[String, Object](
+    "kafka.enabled", "true", "spec.name", "TransactionalProducerTest", "mock.producers", "true"))
+  private val created = context.getBean(classOf[MockProducerFactory]).created
+  private val producer = context.getBean(classOf[TransactionalProducer])
 
-  @BeforeEach
-  def initTransactions(): Unit = kafka.initTransactions()
-
-  @Test
-  def testCommit(): Unit =
-    producer.send("hello")
-
-    assertTrue(kafka.transactionCommitted)
-    assertEquals("hello", kafka.history.get(0).value)
+  @AfterEach
+  def close(): Unit = context.close()
 
   @Test
-  def testFailedCommitIsAbortedAndReported(): Unit =
-    val failure = KafkaException("commit failed")
-    kafka.commitTransactionException = failure
+  def testFailedSendRetiresTheProducer(): Unit =
+    producer.send("first")
+    val failure = KafkaException("send failed")
+    created(0).sendException = failure
 
-    assertSame(failure, assertThrows(classOf[KafkaException], () => producer.send("hello")))
-    assertTrue(kafka.transactionAborted)
-    assertTrue(kafka.history.isEmpty)
+    assertSame(failure, assertThrows(classOf[KafkaException], () => producer.send("lost")))
+    assertTrue(created(0).closed)
 
-  @Test
-  def testFailedAbortDoesNotHideTheFailedCommit(): Unit =
-    val failure = KafkaException("commit failed")
-    val abortFailure = KafkaException("abort failed")
-    kafka.commitTransactionException = failure
-    kafka.abortTransactionException = abortFailure
-
-    assertSame(failure, assertThrows(classOf[KafkaException], () => producer.send("hello")))
-    assertSame(abortFailure, failure.getSuppressed.head)
+    producer.send("second")
+    assertEquals(List("first"), committed(0))
+    assertEquals(List("second"), committed(1))
 
   @Test
-  def testCommitIsTriedAgainAfterATimeout(): Unit =
-    val slowKafka = SlowProducer()
-    slowKafka.initTransactions()
+  def testFencedProducerIsRetired(): Unit =
+    producer.send("first")
+    created(0).fenceProducer()
 
-    TransactionalProducer(slowKafka).send("hello")
+    assertThrows(classOf[ProducerFencedException], () => producer.send("lost"))
 
-    assertTrue(slowKafka.transactionCommitted)
-    assertFalse(slowKafka.closed)
+    producer.send("second")
+    assertEquals(List("second"), committed(1))
 
   @Test
-  def testUnknownCommitIsNotAborted(): Unit =
-    val failure = TimeoutException("commit timed out")
-    kafka.commitTransactionException = failure
+  def testFailedCommitRetiresTheProducer(): Unit =
+    producer.send("first")
+    val failures = List(
+      KafkaException("commit failed"), TimeoutException("commit timed out"), InterruptException("commit interrupted"))
+    assertTrue(Thread.interrupted())
 
-    assertSame(failure, assertThrows(classOf[TimeoutException], () => producer.send("hello")))
-    assertFalse(kafka.transactionAborted)
-    assertTrue(kafka.closed)
+    for (failure, i) <- failures.zipWithIndex do
+      created(i).commitTransactionException = failure
+
+      assertSame(failure, assertThrows(classOf[KafkaException], () => producer.send("lost")))
+      assertFalse(created(i).transactionAborted)
+      assertTrue(created(i).closed)
+
+      producer.send("next")
+      assertEquals(List("next"), committed(i + 1))
 
   @Test
   def testFailedCloseDoesNotHideTheFailedCommit(): Unit =
-    val failure = TimeoutException("commit timed out")
+    val kafka = MockProducer[String, String](true, null, StringSerializer(), StringSerializer())
+    kafka.initTransactions()
+    val failure = KafkaException("commit failed")
     val closeFailure = KafkaException("close failed")
     kafka.commitTransactionException = failure
     kafka.closeException = closeFailure
+    val registry = SingleProducerRegistry(kafka)
 
-    assertSame(failure, assertThrows(classOf[TimeoutException], () => producer.send("hello")))
+    assertSame(failure, assertThrows(classOf[KafkaException], () => TransactionalProducer(registry).send("hello")))
     assertSame(closeFailure, failure.getSuppressed.head)
+    assertEquals(List(kafka), registry.retired.toList)
 
-  @Test
-  def testProducerCanBeUsedAgainAfterAFailedSend(): Unit =
-    val failure = TimeoutException("no metadata")
-    kafka.sendException = failure
+  private def committed(index: Int): List[Any] = created(index).history.asScala.map(_.value).toList
 
-    assertSame(failure, assertThrows(classOf[TimeoutException], () => producer.send("hello")))
-    assertTrue(kafka.transactionAborted)
-    assertFalse(kafka.closed)
+@Requires(property = "mock.producers")
+@Singleton
+@Replaces(classOf[DefaultProducerFactory])
+class MockProducerFactory extends ProducerFactory:
 
-    kafka.sendException = null
-    producer.send("again")
-    assertTrue(kafka.transactionCommitted)
-    assertEquals("again", kafka.history.get(0).value)
+  val created: ListBuffer[MockProducer[?, ?]] = ListBuffer()
 
-  @Test
-  def testInterruptedCommitIsNotAborted(): Unit =
-    kafka.commitTransactionException = InterruptException("commit interrupted")
+  override def createProducer[K, V](config: Properties, ks: Serializer[K], vs: Serializer[V]): Producer[K, V] =
+    val producer = MockProducer[K, V](true, null, ks, vs)
+    created += producer
+    producer
 
-    assertThrows(classOf[InterruptException], () => producer.send("hello"))
-    assertTrue(Thread.interrupted())
-    assertFalse(kafka.transactionAborted)
-    assertTrue(kafka.closed)
+class SingleProducerRegistry(producer: Producer[?, ?]) extends TransactionalProducerRegistry:
 
-/** The first commit times out. */
-class SlowProducer extends MockProducer[String, String](true, null, StringSerializer(), StringSerializer()):
+  val retired: ListBuffer[Producer[?, ?]] = ListBuffer()
 
-  private var timedOut = false
+  override def getTransactionalProducer[K, V](clientId: String, transactionalId: String, keyType: Argument[K], valueType: Argument[V]): Producer[K, V] =
+    producer.asInstanceOf[Producer[K, V]]
 
-  override def commitTransaction(): Unit =
-    if !timedOut then
-      timedOut = true
-      throw TimeoutException("commit timed out")
-    super.commitTransaction()
+  override def close(producer: Producer[?, ?]): Unit = retired += producer
