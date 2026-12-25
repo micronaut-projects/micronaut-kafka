@@ -24,6 +24,7 @@ tasks.withType<Test>().configureEach {
 dependencies {
     testImplementation(platform(mn.micronaut.core.bom))
     testCompileOnly(mn.micronaut.inject.groovy)
+    testCompileOnly(mnSerde.micronaut.serde.processor)
     testImplementation(mnTest.micronaut.test.spock)
     implementation(platform(mnTest.boms.testcontainers))
     implementation(libs.testcontainers.kafka)

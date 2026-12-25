@@ -18,6 +18,8 @@ Note in the previous case offsets will automatically be committed for the whole 
 
 As with one by one message processing, if you set the `OffsetStrategy` to api:configuration.kafka.annotation.OffsetStrategy#DISABLED[] it becomes your responsibility to commit offsets.
 
+NOTE: The following examples have ann:configuration.kafka.annotation.KafkaListener[] on the method. The class that declares the method must then be a bean, for example a `@Singleton`, otherwise the listener is not started.
+
 If you want to commit the entire batch of offsets at once during the course of processing, then the simplest approach is to add an argument of type link:{apimicronaut}messaging/Acknowledgement.html[Acknowledgement] and call the `ack()` method to commit the batch of offsets synchronously:
 
 .Committing a Batch of Offsets Manually with ack()
