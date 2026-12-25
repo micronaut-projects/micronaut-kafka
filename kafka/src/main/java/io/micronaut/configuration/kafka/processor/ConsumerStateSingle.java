@@ -260,7 +260,7 @@ final class ConsumerStateSingle extends ConsumerState {
             boundArguments.put(lastArgument, null);
         }
         final ExecutableBinder<ConsumerRecord<?, ?>> executableBinder = new DefaultExecutableBinder<>(boundArguments);
-        final Object result = executableBinder.bind(method, kafkaConsumerProcessor.getBinderRegistry(), consumerRecord).invoke(consumerBean);
+        final Object result = ListenerResults.await(executableBinder.bind(method, kafkaConsumerProcessor.getBinderRegistry(), consumerRecord).invoke(consumerBean));
         if (result != null) {
             final boolean isPublisher = Publishers.isConvertibleToPublisher(result);
             final Flux<?> publisher = isPublisher ? kafkaConsumerProcessor.convertPublisher(result) : Flux.just(result);
