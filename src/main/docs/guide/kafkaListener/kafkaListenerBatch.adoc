@@ -61,7 +61,11 @@ snippet::io.micronaut.kafka.docs.consumer.batch.manual.BookListener[tags=consume
 
 == Reactive Batch Processing
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 Batch listeners also support defining reactive types (Reactor `Flux` or RxJava rx:Flowable[]) as the method argument.
+
+[.lang-typescript]
+Batch listeners also support an `AsyncIterable` as the method argument.
 
 Add the library https://micronaut-projects.github.io/micronaut-reactor/latest/guide/[Micronaut Reactor] or https://micronaut-projects.github.io/micronaut-rxjava3/latest/guide/[Micronaut RxJava 3] to your application's dependencies.
 

@@ -10,10 +10,36 @@ Alternatively, the same transaction demarcation can be done by hand with an inje
 
 snippet::io.micronaut.kafka.docs.producer.config.TransactionalProducer[tags = 'clazz']
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
+--
 <1> The injected `Producer` is already initialized for transactions, so `initTransactions()` must not be called again
 <2> Every `send` operation is wrapped in a transaction
 <3> The transaction is committed once the records are sent
 <4> The transaction is aborted if sending fails
+--
+
+[.lang-typescript]
+--
+<1> The injected `Producer` is already initialized for transactions, so `initTransactions()` must not be called again
+<2> `@Async` calls the method on the executor `kafka-transactions`, and `@ExecuteOn` lets it block there: the event loop of the caller does not wait for the broker
+<3> Every `send` operation is wrapped in a transaction
+<4> The transaction is committed once the records are sent
+<5> The transaction is aborted if sending fails
+--
+
+[.lang-typescript]
+--
+A producer has one transaction at a time, so the executor has one thread, which runs the transactions one after another:
+
+[configuration]
+----
+micronaut:
+  executors:
+    kafka-transactions:
+      type: fixed
+      n-threads: 1
+----
+--
 
 [NOTE]
 ====

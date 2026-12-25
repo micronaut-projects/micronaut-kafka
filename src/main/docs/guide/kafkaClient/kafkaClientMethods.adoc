@@ -15,7 +15,7 @@ There are a number of ways you can include message headers. One way is to annota
 
 snippet::io.micronaut.kafka.docs.producer.methods.ProductClient[tags=messageheader,indents=0]
 
-[.lang-java.lang-kotlin.lang-groovy]
+[.lang-java.lang-kotlin.lang-groovy.lang-typescript]
 The example above will include the value of the `myHeader` argument as a header called `My-Header`.
 
 [.lang-python]
@@ -58,6 +58,9 @@ Add the library https://micronaut-projects.github.io/micronaut-reactor/latest/gu
 
 The following sections, which use Micronaut Reactor, cover advised configuration and possible method signatures and behaviour:
 
+[.lang-typescript]
+NOTE: In TypeScript a `Promise` is the counterpart of `CompletableFuture`, and an `AsyncIterable` that of a reactive type.
+
 ==== Configuring An Executor
 As the `send` method of `KafkaProducer` can block the calling thread, it is recommended that you specify an executor to be used when returning either reactive types or `CompletableFuture`. This will ensure that the `send` logic is executed on a separate thread from that of the caller, and avoid undesirable conditions such as blocking of the Micronaut server's event loop.
 
@@ -84,13 +87,21 @@ Note that an `executor` specified in the annotation will take precedent over tha
 
 snippet::io.micronaut.kafka.docs.producer.methods.BookClient[tags=mono,indents=0]
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 The implementation will return a `Mono` that when subscribed to will subscribe to the passed `Mono` and send the emitted item as a `ProducerRecord` emitting the item again if successful or an error otherwise.
+
+[.lang-typescript]
+In TypeScript the method receives the item itself. The implementation will send it as a `ProducerRecord` and return a `Promise` that is fulfilled with the item if successful and rejected otherwise.
 
 ==== Flux Value and Return Type
 
 snippet::io.micronaut.kafka.docs.producer.methods.BookClient[tags=flux,indents=0]
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 The implementation will return a Reactor `Flux` that when subscribed to will subscribe to the passed `Flux` and for each emitted item will send a `ProducerRecord` emitting the resulting Kafka `RecordMetadata` if successful or an error otherwise.
+
+[.lang-typescript]
+The implementation will return an `AsyncIterable`. When it is read with `for await`, it reads the passed `AsyncIterable`, sends a `ProducerRecord` for each item and gives the resulting Kafka `RecordMetadata` if successful or an error otherwise.
 
 === Available Annotations
 

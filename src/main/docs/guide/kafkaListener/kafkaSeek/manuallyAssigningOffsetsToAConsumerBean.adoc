@@ -12,6 +12,9 @@ snippet::io.micronaut.kafka.docs.seek.aware.ProductListener[]
 <2> The `onPartitionsRevoked` can be used to save offsets
 <3> The `onPartitionsAssigned` can use used to read offsets and seek to a specific position. In this trivial example we just seek to the offset 1 (skipping the first record).
 
+[.lang-typescript]
+IMPORTANT: Kafka calls these methods while it polls, and its consumer refuses calls from any other thread. The methods are therefore annotated with `@ExecuteOn(TaskExecutors.MESSAGE_CONSUMER)`, which runs them on the consumer thread instead of an event loop. The listener must not be annotated with `@OneObject`, which always runs on its event loop.
+
 TIP: api:configuration.kafka.ConsumerSeekAware[] provides a convenient api:configuration.kafka.seek.KafkaSeeker[] object that can be used to perform api:configuration.kafka.seek.KafkaSeekOperation[]s immediately on the underlying consumer.
 
 Alternatively, when more fine-grained access to the Kafka consumer is required, your consumer bean can instead implement the link:{kafkaapi}/org/apache/kafka/clients/consumer/ConsumerRebalanceListener.html[ConsumerRebalanceListener] and api:configuration.kafka.ConsumerAware[] interfaces:
@@ -23,3 +26,6 @@ snippet::io.micronaut.kafka.docs.seek.rebalance.ProductListener[]
 <1> The `setKafkaConsumer` of the api:configuration.kafka.ConsumerAware[] allows access to the underlying consumer
 <2> The `onPartitionsRevoked` can be used to save offsets
 <3> The `onPartitionsAssigned` can use used to read offsets and seek to a specific position. In this trivial example we just seek to the offset 1 (skipping the first record).
+
+[.lang-typescript]
+NOTE: `setKafkaConsumer` is called on another thread than the callbacks, and may reach another instance of the listener. `ProductConsumer` is a bean annotated with `@OneObject`, which all instances share.
