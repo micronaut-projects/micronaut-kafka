@@ -157,7 +157,7 @@ final class ConsumerInfo {
         String groupId,
         OffsetStrategy offsetStrategy,
         AnnotationValue<KafkaListener> kafkaListener,
-        Properties properties,
+        Map<?, ?> properties,
         List<ExecutableMethod<?, ?>> methods,
         List<AnnotationValue<Topic>> topicAnnotations,
         Map<ExecutableMethod<?, ?>, List<ConsumerRecordInterceptor<?, ?>>> consumerRecordInterceptorsByMethod

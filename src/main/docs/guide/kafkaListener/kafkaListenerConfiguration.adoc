@@ -110,3 +110,31 @@ Use `isolation` member to define if you want to receive messages that haven't be
 ==== Custom offset strategy
 
 There is a special offset strategy `OffsetStrategy.SEND_TO_TRANSACTION` that can only be used with an associated producer, only applicable when `SendTo` is used.
+
+=== Registering a consumer at runtime
+
+Inject api:configuration.kafka.ConsumerRegistrar[] to start a preconfigured Kafka consumer when the topic or group becomes known at runtime.
+The following helper sets the group and disables Kafka auto-commit so Micronaut can commit synchronously after each record.
+
+snippet::io.micronaut.kafka.docs.consumer.config.ProgrammaticConsumerTest[tags=register, indent=0]
+
+Pass a `ConsumerRegistrar.RegistrationContext` to `register`.
+Use its unique ID to look up, pause and resume the consumer through api:configuration.kafka.ConsumerRegistry[].
+When using `CooperativeStickyAssignor`, supply the consumer configuration with `withConfiguration(config)`.
+Micronaut reads only `partition.assignment.strategy` to identify expected commit failures during cooperative rebalances and log them at WARN.
+You can omit `withConfiguration` when using Kafka's default assignment strategy.
+The callback receives one Kafka `ConsumerRecord` at a time on the polling thread.
+By default, Micronaut uses the application exception handler. To handle errors locally, supply a api:configuration.kafka.exceptions.KafkaListenerExceptionHandler[] with `withExceptionHandler(handler)`.
+If the callback throws, Micronaut invokes the handler and continues with the next record in the same poll.
+The failed record is skipped without retry, so the committed offset can advance past it.
+
+Use a fresh consumer for each registration. After registration succeeds, Micronaut polls and closes the consumer at application shutdown.
+A duplicate ID is rejected before the new consumer subscribes, even when another registration is still starting.
+Each polling loop occupies one worker in the `consumer` executor. Allow enough workers for both annotated and runtime consumers.
+If no worker becomes available within one second, `register` throws `IllegalStateException` and leaves the ID available for retry.
+If registration fails, close the consumer yourself as shown above.
+Enable Kafka auto-commit only with `OffsetStrategy.AUTO`. Transactional forwarding with `SEND_TO_TRANSACTION` requires an annotated listener.
+
+In <<kafkaDevelopmentMode,development mode>>, a listener or serializer change can replace the registrar and close its consumers.
+To restore runtime registrations, listen for api:configuration.kafka.event.KafkaConsumerRegistrarReloadedEvent[] with an `@EventListener` method.
+For each ID in `event.getConsumerIds()` that your application component owns, create a fresh consumer and register it through `event.getSource()`.
