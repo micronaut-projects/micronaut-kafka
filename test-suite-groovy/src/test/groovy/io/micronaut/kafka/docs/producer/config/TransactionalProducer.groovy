@@ -1,12 +1,11 @@
 package io.micronaut.kafka.docs.producer.config
 
-import io.micronaut.configuration.kafka.annotation.KafkaClient
+import io.micronaut.configuration.kafka.TransactionalProducerRegistry
 import io.micronaut.context.annotation.Requires
+import io.micronaut.core.type.Argument
 import jakarta.inject.Singleton
 import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.clients.producer.ProducerRecord
-import org.apache.kafka.common.errors.InterruptException
-import org.apache.kafka.common.errors.TimeoutException
 
 import java.time.Duration
 
@@ -15,38 +14,34 @@ import java.time.Duration
 @Singleton
 class TransactionalProducer {
 
-    private final Producer<String, String> producer
+    private final TransactionalProducerRegistry registry
 
-    TransactionalProducer(@KafkaClient(id = "my-client", transactionalId = "my-tx-id") Producer<String, String> producer) {
-        this.producer = producer // <1>
+    TransactionalProducer(TransactionalProducerRegistry registry) {
+        this.registry = registry
     }
 
     synchronized void send(String message) {
-        producer.beginTransaction() // <2>
-        boolean committing = false
+        Producer<String, String> producer = registry.getTransactionalProducer(
+            "my-client", "my-tx-id", Argument.STRING, Argument.STRING) // <1>
         try {
+            producer.beginTransaction() // <2>
             producer.send(new ProducerRecord<>("messages", message))
-            committing = true
-            commit() // <3>
+            producer.commitTransaction() // <3>
         } catch (Exception e) {
-            try {
-                if (committing && (e instanceof TimeoutException || e instanceof InterruptException)) {
-                    producer.close(Duration.ZERO) // <4>
-                } else {
-                    producer.abortTransaction() // <5>
-                }
-            } catch (Exception cleanUpFailure) {
-                e.addSuppressed(cleanUpFailure)
-            }
+            retire(producer, e)
             throw e
         }
     }
 
-    private void commit() {
+    private void retire(Producer<?, ?> producer, Exception failure) {
         try {
-            producer.commitTransaction()
-        } catch (TimeoutException ignored) {
-            producer.commitTransaction()
+            try {
+                producer.close(Duration.ZERO) // <4>
+            } finally {
+                registry.close(producer)
+            }
+        } catch (Exception closeFailure) {
+            failure.addSuppressed(closeFailure)
         }
     }
 }

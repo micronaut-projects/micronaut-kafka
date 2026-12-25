@@ -4,19 +4,18 @@ Transaction processing can be enabled by defining `transactionalId` on `@KafkaCl
 
 snippet::io.micronaut.kafka.docs.producer.config.TransactionalClient[tags = 'clazz']
 
-Alternatively, the same transaction demarcation can be done by hand with an injected transactional `Producer` (see <<kafkaClientScope,Injecting Kafka Producer Beans>>):
+Alternatively, the same transaction demarcation can be done by hand with a `Producer` from the api:configuration.kafka.TransactionalProducerRegistry[]:
 
 .Alternative Kafka producer transactional code
 
 snippet::io.micronaut.kafka.docs.producer.config.TransactionalProducer[tags = 'clazz']
 
-<1> The injected `Producer` is already initialized for transactions, so `initTransactions()` must not be called again
+<1> The registry creates the `Producer` on first use, or after the previous one was closed, and initializes it for transactions, so `initTransactions()` must not be called again
 <2> Every `send` operation is wrapped in a transaction. A producer has one transaction at a time, so concurrent calls wait for each other
-<3> The transaction is committed once the records are sent. The commit is tried again if it times out
-<4> If the commit still times out, or is interrupted, the broker may or may not have committed the transaction, so it must not be aborted. The producer is closed and cannot send any more messages
-<5> The transaction is aborted if sending fails, or if the commit fails for another reason. The producer can be used again, unless the abort fails too
+<3> The transaction is committed once the records are sent. If sending a record failed, this throws the exception
+<4> After a failure the producer is closed without waiting and removed from the registry. The next `send` gets a new producer, whose initialization first completes or aborts the unfinished transaction
 
-In both cases the exception is thrown again, so that the caller knows that the transaction was not confirmed.
+The original exception is thrown again, so that the caller knows that the transaction was not confirmed. If the commit itself failed, the message may still have been sent, so sending it again can create a duplicate.
 
 [NOTE]
 ====

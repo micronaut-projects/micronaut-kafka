@@ -1,121 +1,123 @@
 package io.micronaut.kafka.docs.producer.config
 
+import io.micronaut.configuration.kafka.DefaultProducerFactory
+import io.micronaut.configuration.kafka.ProducerFactory
+import io.micronaut.configuration.kafka.TransactionalProducerRegistry
+import io.micronaut.context.ApplicationContext
+import io.micronaut.context.annotation.Replaces
+import io.micronaut.context.annotation.Requires
+import io.micronaut.core.type.Argument
+import jakarta.inject.Singleton
 import org.apache.kafka.clients.producer.MockProducer
+import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.common.KafkaException
 import org.apache.kafka.common.errors.InterruptException
+import org.apache.kafka.common.errors.ProducerFencedException
 import org.apache.kafka.common.errors.TimeoutException
+import org.apache.kafka.common.serialization.Serializer
 import org.apache.kafka.common.serialization.StringSerializer
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.Properties
 
 class TransactionalProducerTest {
 
-    private val kafka = MockProducer(true, null, StringSerializer(), StringSerializer())
-    private val producer = TransactionalProducer(kafka)
+    private val context = ApplicationContext.run(mapOf<String, Any>("kafka.enabled" to true, "spec.name" to "TransactionalProducerTest"))
+    private val created = context.getBean(MockProducerFactory::class.java).created
+    private val producer = context.getBean(TransactionalProducer::class.java)
 
-    @BeforeEach
-    fun initTransactions() {
-        kafka.initTransactions()
+    @AfterEach
+    fun close() {
+        context.close()
     }
 
     @Test
-    fun testCommit() {
-        producer.send("hello")
+    fun testFailedSendRetiresTheProducer() {
+        producer.send("first")
+        val failure = KafkaException("send failed")
+        created[0].sendException = failure
 
-        assertTrue(kafka.transactionCommitted())
-        assertEquals("hello", kafka.history()[0].value())
+        assertSame(failure, assertThrows(KafkaException::class.java) { producer.send("lost") })
+        assertTrue(created[0].closed())
+
+        producer.send("second")
+        assertEquals(listOf("first"), committed(0))
+        assertEquals(listOf("second"), committed(1))
     }
 
     @Test
-    fun testFailedCommitIsAbortedAndReported() {
-        val failure = KafkaException("commit failed")
-        kafka.commitTransactionException = failure
+    fun testFencedProducerIsRetired() {
+        producer.send("first")
+        created[0].fenceProducer()
 
-        assertSame(failure, assertThrows(KafkaException::class.java) { producer.send("hello") })
-        assertTrue(kafka.transactionAborted())
-        assertTrue(kafka.history().isEmpty())
+        assertThrows(ProducerFencedException::class.java) { producer.send("lost") }
+
+        producer.send("second")
+        assertEquals(listOf("second"), committed(1))
     }
 
     @Test
-    fun testFailedAbortDoesNotHideTheFailedCommit() {
-        val failure = KafkaException("commit failed")
-        val abortFailure = KafkaException("abort failed")
-        kafka.commitTransactionException = failure
-        kafka.abortTransactionException = abortFailure
+    fun testFailedCommitRetiresTheProducer() {
+        producer.send("first")
+        val failures = listOf(
+            KafkaException("commit failed"), TimeoutException("commit timed out"), InterruptException("commit interrupted"))
+        assertTrue(Thread.interrupted())
 
-        assertSame(failure, assertThrows(KafkaException::class.java) { producer.send("hello") })
-        assertSame(abortFailure, failure.suppressed[0])
-    }
+        failures.forEachIndexed { i, failure ->
+            created[i].commitTransactionException = failure
 
-    @Test
-    fun testCommitIsTriedAgainAfterATimeout() {
-        val slowKafka = object : MockProducer<String, String>(true, null, StringSerializer(), StringSerializer()) {
-            private var timedOut = false
+            assertSame(failure, assertThrows(KafkaException::class.java) { producer.send("lost") })
+            assertFalse(created[i].transactionAborted())
+            assertTrue(created[i].closed())
 
-            override fun commitTransaction() {
-                if (!timedOut) {
-                    timedOut = true
-                    throw TimeoutException("commit timed out")
-                }
-                super.commitTransaction()
-            }
+            producer.send("next")
+            assertEquals(listOf("next"), committed(i + 1))
         }
-        slowKafka.initTransactions()
-
-        TransactionalProducer(slowKafka).send("hello")
-
-        assertTrue(slowKafka.transactionCommitted())
-        assertFalse(slowKafka.closed())
-    }
-
-    @Test
-    fun testUnknownCommitIsNotAborted() {
-        val failure = TimeoutException("commit timed out")
-        kafka.commitTransactionException = failure
-
-        assertSame(failure, assertThrows(TimeoutException::class.java) { producer.send("hello") })
-        assertFalse(kafka.transactionAborted())
-        assertTrue(kafka.closed())
     }
 
     @Test
     fun testFailedCloseDoesNotHideTheFailedCommit() {
-        val failure = TimeoutException("commit timed out")
+        val kafka = MockProducer(true, null, StringSerializer(), StringSerializer())
+        kafka.initTransactions()
+        val failure = KafkaException("commit failed")
         val closeFailure = KafkaException("close failed")
         kafka.commitTransactionException = failure
         kafka.closeException = closeFailure
+        val retired = mutableListOf<Producer<*, *>>()
+        val producer = TransactionalProducer(object : TransactionalProducerRegistry {
+            @Suppress("UNCHECKED_CAST")
+            override fun <K : Any, V : Any> getTransactionalProducer(
+                clientId: String?, transactionalId: String, keyType: Argument<K>, valueType: Argument<V>
+            ): Producer<K, V> = kafka as Producer<K, V>
 
-        assertSame(failure, assertThrows(TimeoutException::class.java) { producer.send("hello") })
+            override fun close(producer: Producer<*, *>) {
+                retired.add(producer)
+            }
+        })
+
+        assertSame(failure, assertThrows(KafkaException::class.java) { producer.send("hello") })
         assertSame(closeFailure, failure.suppressed[0])
+        assertEquals(listOf<Any>(kafka), retired)
     }
 
-    @Test
-    fun testProducerCanBeUsedAgainAfterAFailedSend() {
-        val failure = TimeoutException("no metadata")
-        kafka.sendException = failure
+    private fun committed(index: Int) = created[index].history().map { it.value() }
 
-        assertSame(failure, assertThrows(TimeoutException::class.java) { producer.send("hello") })
-        assertTrue(kafka.transactionAborted())
-        assertFalse(kafka.closed())
+    @Requires(property = "spec.name", value = "TransactionalProducerTest")
+    @Singleton
+    @Replaces(DefaultProducerFactory::class)
+    class MockProducerFactory : ProducerFactory {
 
-        kafka.sendException = null
-        producer.send("again")
-        assertTrue(kafka.transactionCommitted())
-        assertEquals("again", kafka.history()[0].value())
-    }
+        val created = mutableListOf<MockProducer<*, *>>()
 
-    @Test
-    fun testInterruptedCommitIsNotAborted() {
-        kafka.commitTransactionException = InterruptException("commit interrupted")
-
-        assertThrows(InterruptException::class.java) { producer.send("hello") }
-        assertTrue(Thread.interrupted())
-        assertFalse(kafka.transactionAborted())
-        assertTrue(kafka.closed())
+        override fun <K : Any, V : Any> createProducer(config: Properties, ks: Serializer<K>?, vs: Serializer<V>?): Producer<K, V> {
+            val producer = MockProducer(true, null, ks, vs)
+            created.add(producer)
+            return producer
+        }
     }
 }

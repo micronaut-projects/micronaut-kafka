@@ -2,14 +2,13 @@
 import logging
 from threading import Lock
 # end::clazz[]
-from typing import Annotated
 
 from jakarta.inject import Singleton
 from java.time import Duration
-from micronaut.configuration.kafka.annotation import KafkaClient
+from micronaut.configuration.kafka import TransactionalProducerRegistry
 from micronaut.context.annotation import Requires
-from org.apache.kafka.clients.producer import Producer, ProducerRecord
-from org.apache.kafka.common.errors import InterruptException, TimeoutException
+from micronaut.core.type import Argument
+from org.apache.kafka.clients.producer import ProducerRecord
 
 
 @Requires(property="spec.name", value="TransactionalProducerTest")
@@ -17,31 +16,28 @@ from org.apache.kafka.common.errors import InterruptException, TimeoutException
 @Singleton
 class TransactionalProducer:
 
-    def __init__(self, producer: Annotated[Producer[str, str], KafkaClient(id="my-client", transactionalId="my-tx-id")]):
-        self.producer = producer  # <1>
+    def __init__(self, registry: TransactionalProducerRegistry):
+        self.registry = registry
         self.lock = Lock()
 
     def send(self, message: str) -> None:
         with self.lock:
-            self.producer.beginTransaction()  # <2>
-            committing = False
+            producer = self.registry.getTransactionalProducer(
+                "my-client", "my-tx-id", Argument.STRING, Argument.STRING)  # <1>
             try:
-                self.producer.send(ProducerRecord("messages", message))
-                committing = True
-                self._commit()  # <3>
-            except Exception as e:
-                try:
-                    if committing and isinstance(e, (TimeoutException, InterruptException)):
-                        self.producer.close(Duration.ZERO)  # <4>
-                    else:
-                        self.producer.abortTransaction()  # <5>
-                except Exception as clean_up_failure:
-                    logging.warning("Failed to clean up the transaction: %s", clean_up_failure)
+                producer.beginTransaction()  # <2>
+                producer.send(ProducerRecord("messages", message))
+                producer.commitTransaction()  # <3>
+            except Exception:
+                self._retire(producer)
                 raise
 
-    def _commit(self) -> None:
+    def _retire(self, producer) -> None:
         try:
-            self.producer.commitTransaction()
-        except TimeoutException:
-            self.producer.commitTransaction()
+            try:
+                producer.close(Duration.ZERO)  # <4>
+            finally:
+                self.registry.close(producer)
+        except Exception as close_failure:
+            logging.warning("Failed to close the producer: %s", close_failure)
 # end::clazz[]

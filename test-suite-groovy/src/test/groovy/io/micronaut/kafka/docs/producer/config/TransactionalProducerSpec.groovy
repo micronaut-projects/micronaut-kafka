@@ -1,147 +1,128 @@
 package io.micronaut.kafka.docs.producer.config
 
+import io.micronaut.configuration.kafka.DefaultProducerFactory
+import io.micronaut.configuration.kafka.ProducerFactory
+import io.micronaut.configuration.kafka.TransactionalProducerRegistry
+import io.micronaut.context.ApplicationContext
+import io.micronaut.context.annotation.Replaces
+import io.micronaut.context.annotation.Requires
+import jakarta.inject.Singleton
 import org.apache.kafka.clients.producer.MockProducer
+import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.common.KafkaException
 import org.apache.kafka.common.errors.InterruptException
+import org.apache.kafka.common.errors.ProducerFencedException
 import org.apache.kafka.common.errors.TimeoutException
+import org.apache.kafka.common.serialization.Serializer
 import org.apache.kafka.common.serialization.StringSerializer
+import spock.lang.AutoCleanup
 import spock.lang.Specification
 
 class TransactionalProducerSpec extends Specification {
 
-    MockProducer<String, String> kafka = new MockProducer<>(true, null, new StringSerializer(), new StringSerializer())
-    TransactionalProducer producer = new TransactionalProducer(kafka)
+    @AutoCleanup
+    ApplicationContext context = ApplicationContext.run('kafka.enabled': true, 'spec.name': 'TransactionalProducerTest')
+    List<MockProducer> created = context.getBean(MockProducerFactory).created
+    TransactionalProducer producer = context.getBean(TransactionalProducer)
 
-    void setup() {
-        kafka.initTransactions()
-    }
-
-    void "a message is committed"() {
-        when:
-        producer.send('hello')
-
-        then:
-        kafka.transactionCommitted()
-        kafka.history()[0].value() == 'hello'
-    }
-
-    void "a failed commit is aborted and reported"() {
+    void "a failed send retires the producer"() {
         given:
-        def failure = new KafkaException('commit failed')
-        kafka.commitTransactionException = failure
+        producer.send('first')
+        def failure = new KafkaException('send failed')
+        created[0].sendException = failure
 
         when:
-        producer.send('hello')
+        producer.send('lost')
 
         then:
         def e = thrown(KafkaException)
         e.is(failure)
-        kafka.transactionAborted()
-        kafka.history().empty
-    }
-
-    void "a failed abort does not hide the failed commit"() {
-        given:
-        def failure = new KafkaException('commit failed')
-        def abortFailure = new KafkaException('abort failed')
-        kafka.commitTransactionException = failure
-        kafka.abortTransactionException = abortFailure
+        created[0].closed()
 
         when:
-        producer.send('hello')
+        producer.send('second')
+
+        then:
+        created[0].history()*.value() == ['first']
+        created[1].history()*.value() == ['second']
+    }
+
+    void "a fenced producer is retired"() {
+        given:
+        producer.send('first')
+        created[0].fenceProducer()
+
+        when:
+        producer.send('lost')
+
+        then:
+        thrown(ProducerFencedException)
+
+        when:
+        producer.send('second')
+
+        then:
+        created[1].history()*.value() == ['second']
+    }
+
+    void "a failed commit retires the producer"() {
+        given:
+        Thread.interrupted() // creating an InterruptException interrupts the thread
+        producer.send('first')
+        created[0].commitTransactionException = failure
+
+        when:
+        producer.send('lost')
 
         then:
         def e = thrown(KafkaException)
         e.is(failure)
-        e.suppressed[0].is(abortFailure)
-    }
-
-    void "the commit is tried again after a timeout"() {
-        given:
-        def slowKafka = new SlowProducer()
-        slowKafka.initTransactions()
+        !created[0].transactionAborted()
+        created[0].closed()
 
         when:
-        new TransactionalProducer(slowKafka).send('hello')
+        producer.send('second')
 
         then:
-        slowKafka.transactionCommitted()
-        !slowKafka.closed()
-    }
-
-    void "a transaction is not aborted when the outcome of the commit is unknown"() {
-        given:
-        kafka.commitTransactionException = failure
-
-        when:
-        producer.send('hello')
-
-        then:
-        def e = thrown(KafkaException)
-        e.is(failure)
-        !kafka.transactionAborted()
-        kafka.closed()
-
-        cleanup:
-        Thread.interrupted()
+        created[1].history()*.value() == ['second']
 
         where:
-        failure << [new TimeoutException('commit timed out'), new InterruptException('commit interrupted')]
+        failure << [new KafkaException('commit failed'), new TimeoutException('commit timed out'), new InterruptException('commit interrupted')]
     }
 
     void "a failed close does not hide the failed commit"() {
         given:
-        def failure = new TimeoutException('commit timed out')
+        def kafka = new MockProducer<>(true, null, new StringSerializer(), new StringSerializer())
+        kafka.initTransactions()
+        def failure = new KafkaException('commit failed')
         def closeFailure = new KafkaException('close failed')
         kafka.commitTransactionException = failure
         kafka.closeException = closeFailure
+        def registry = Mock(TransactionalProducerRegistry)
 
         when:
-        producer.send('hello')
+        new TransactionalProducer(registry).send('hello')
 
         then:
-        def e = thrown(TimeoutException)
+        1 * registry.getTransactionalProducer(*_) >> kafka
+        1 * registry.close(kafka)
+        def e = thrown(KafkaException)
         e.is(failure)
         e.suppressed[0].is(closeFailure)
     }
 
-    void "the producer can be used again after a failed send"() {
-        given:
-        def failure = new TimeoutException('no metadata')
-        kafka.sendException = failure
+    @Requires(property = 'spec.name', value = 'TransactionalProducerTest')
+    @Singleton
+    @Replaces(DefaultProducerFactory)
+    static class MockProducerFactory implements ProducerFactory {
 
-        when:
-        producer.send('hello')
-
-        then:
-        def e = thrown(TimeoutException)
-        e.is(failure)
-        kafka.transactionAborted()
-        !kafka.closed()
-
-        when:
-        kafka.sendException = null
-        producer.send('again')
-
-        then:
-        kafka.transactionCommitted()
-        kafka.history()[0].value() == 'again'
-    }
-
-    static class SlowProducer extends MockProducer<String, String> {
-        private boolean timedOut
-
-        SlowProducer() {
-            super(true, null, new StringSerializer(), new StringSerializer())
-        }
+        final List<MockProducer> created = []
 
         @Override
-        void commitTransaction() {
-            if (!timedOut) {
-                timedOut = true
-                throw new TimeoutException('commit timed out')
-            }
-            super.commitTransaction()
+        <K, V> Producer<K, V> createProducer(Properties config, Serializer<K> ks, Serializer<V> vs) {
+            def producer = new MockProducer<K, V>(true, null, ks, vs)
+            created << producer
+            return producer
         }
     }
 }

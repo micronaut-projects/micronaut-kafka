@@ -9,21 +9,23 @@ from org.junit.jupiter.api import Test
 from .TransactionalProducer import TransactionalProducer
 
 
-# The first commit times out.
-class SlowProducer:
+# Creates a producer when there is none, as the registry of Micronaut Kafka does.
+class MockRegistry:
 
-    def __init__(self, producer):
-        self.producer = producer
-        self.timed_out = False
+    def __init__(self):
+        self.created = []
+        self.current = None
 
-    def __getattr__(self, name):
-        return getattr(self.producer, name)
+    def getTransactionalProducer(self, client_id, transactional_id, key_type, value_type):
+        if self.current is None:
+            self.current = MockProducer(True, None, StringSerializer(), StringSerializer())
+            self.current.initTransactions()
+            self.created.append(self.current)
+        return self.current
 
-    def commitTransaction(self) -> None:
-        if not self.timed_out:
-            self.timed_out = True
-            raise TimeoutException("commit timed out")
-        self.producer.commitTransaction()
+    def close(self, producer) -> None:
+        self.current = None
+        producer.close()
 
 
 @MicronautTest
@@ -31,104 +33,66 @@ class SlowProducer:
 class TransactionalProducerTest:
 
     @Test
-    def test_commit(self):
-        kafka = self.create_kafka_producer()
+    def test_failed_send_retires_the_producer(self):
+        registry, producer = self.send_first_message()
+        registry.created[0].sendException = KafkaException("send failed")
 
-        TransactionalProducer(kafka).send("hello")
+        assert self.failure_of(producer) == "send failed"
+        assert registry.created[0].closed()
 
-        assert kafka.transactionCommitted()
-        assert kafka.history().get(0).value() == "hello"
-
-    @Test
-    def test_failed_commit_is_aborted_and_reported(self):
-        kafka = self.create_kafka_producer()
-        kafka.commitTransactionException = KafkaException("commit failed")
-
-        message = None
-        try:
-            TransactionalProducer(kafka).send("hello")
-        except KafkaException as e:
-            message = e.getMessage()
-
-        assert message == "commit failed"
-        assert kafka.transactionAborted()
-        assert kafka.history().isEmpty()
+        producer.send("second")
+        assert self.committed(registry.created[0]) == ["first"]
+        assert self.committed(registry.created[1]) == ["second"]
 
     @Test
-    def test_failed_abort_does_not_hide_the_failed_commit(self):
-        kafka = self.create_kafka_producer()
-        kafka.commitTransactionException = KafkaException("commit failed")
-        kafka.abortTransactionException = KafkaException("abort failed")
+    def test_fenced_producer_is_retired(self):
+        registry, producer = self.send_first_message()
+        registry.created[0].fenceProducer()
 
-        message = None
-        try:
-            TransactionalProducer(kafka).send("hello")
-        except KafkaException as e:
-            message = e.getMessage()
+        assert self.failure_of(producer) is not None
 
-        assert message == "commit failed"
+        producer.send("second")
+        assert self.committed(registry.created[1]) == ["second"]
 
     @Test
-    def test_commit_is_tried_again_after_a_timeout(self):
-        kafka = SlowProducer(self.create_kafka_producer())
+    def test_failed_commit_retires_the_producer(self):
+        for failure in [KafkaException("commit failed"), TimeoutException("commit timed out")]:
+            registry, producer = self.send_first_message()
+            registry.created[0].commitTransactionException = failure
 
-        TransactionalProducer(kafka).send("hello")
+            assert self.failure_of(producer) == failure.getMessage()
+            assert not registry.created[0].transactionAborted()
+            assert registry.created[0].closed()
 
-        assert kafka.transactionCommitted()
-        assert not kafka.closed()
-
-    @Test
-    def test_unknown_commit_is_not_aborted(self):
-        kafka = self.create_kafka_producer()
-        kafka.commitTransactionException = TimeoutException("commit timed out")
-
-        message = None
-        try:
-            TransactionalProducer(kafka).send("hello")
-        except TimeoutException as e:
-            message = e.getMessage()
-
-        assert message == "commit timed out"
-        assert not kafka.transactionAborted()
-        assert kafka.closed()
+            producer.send("second")
+            assert self.committed(registry.created[1]) == ["second"]
 
     @Test
     def test_failed_close_does_not_hide_the_failed_commit(self):
-        kafka = self.create_kafka_producer()
-        kafka.commitTransactionException = TimeoutException("commit timed out")
-        kafka.closeException = KafkaException("close failed")
+        registry, producer = self.send_first_message()
+        registry.created[0].commitTransactionException = KafkaException("commit failed")
+        registry.created[0].closeException = KafkaException("close failed")
 
-        message = None
-        try:
-            TransactionalProducer(kafka).send("hello")
-        except KafkaException as e:
-            message = e.getMessage()
+        assert self.failure_of(producer) == "commit failed"
 
-        assert message == "commit timed out"
-
-    @Test
-    def test_producer_can_be_used_again_after_a_failed_send(self):
-        kafka = self.create_kafka_producer()
-        kafka.sendException = TimeoutException("no metadata")
-        producer = TransactionalProducer(kafka)
-
-        message = None
-        try:
-            producer.send("hello")
-        except TimeoutException as e:
-            message = e.getMessage()
-
-        assert message == "no metadata"
-        assert kafka.transactionAborted()
-        assert not kafka.closed()
-
-        kafka.sendException = None
-        producer.send("again")
-        assert kafka.transactionCommitted()
-        assert kafka.history().get(0).value() == "again"
+        producer.send("second")
+        assert self.committed(registry.created[1]) == ["second"]
 
     @staticmethod
-    def create_kafka_producer() -> MockProducer:
-        kafka = MockProducer(True, None, StringSerializer(), StringSerializer())
-        kafka.initTransactions()
-        return kafka
+    def send_first_message():
+        registry = MockRegistry()
+        producer = TransactionalProducer(registry)
+        producer.send("first")
+        return registry, producer
+
+    @staticmethod
+    def failure_of(producer):
+        try:
+            producer.send("lost")
+        except KafkaException as e:
+            return e.getMessage()
+        return None
+
+    @staticmethod
+    def committed(kafka):
+        return [message.value() for message in kafka.history()]
