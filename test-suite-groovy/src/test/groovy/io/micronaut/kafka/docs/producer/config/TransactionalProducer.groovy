@@ -23,17 +23,20 @@ class TransactionalProducer {
 
     synchronized void send(String message) {
         producer.beginTransaction() // <2>
+        boolean committing = false
         try {
             producer.send(new ProducerRecord<>("messages", message))
+            committing = true
             commit() // <3>
-        } catch (TimeoutException | InterruptException e) {
-            producer.close(Duration.ZERO) // <4>
-            throw e
         } catch (Exception e) {
             try {
-                producer.abortTransaction() // <5>
-            } catch (Exception abortFailure) {
-                e.addSuppressed(abortFailure)
+                if (committing && (e instanceof TimeoutException || e instanceof InterruptException)) {
+                    producer.close(Duration.ZERO) // <4>
+                } else {
+                    producer.abortTransaction() // <5>
+                }
+            } catch (Exception cleanUpFailure) {
+                e.addSuppressed(cleanUpFailure)
             }
             throw e
         }

@@ -89,6 +89,45 @@ class TransactionalProducerSpec extends Specification {
         failure << [new TimeoutException('commit timed out'), new InterruptException('commit interrupted')]
     }
 
+    void "a failed close does not hide the failed commit"() {
+        given:
+        def failure = new TimeoutException('commit timed out')
+        def closeFailure = new KafkaException('close failed')
+        kafka.commitTransactionException = failure
+        kafka.closeException = closeFailure
+
+        when:
+        producer.send('hello')
+
+        then:
+        def e = thrown(TimeoutException)
+        e.is(failure)
+        e.suppressed[0].is(closeFailure)
+    }
+
+    void "the producer can be used again after a failed send"() {
+        given:
+        def failure = new TimeoutException('no metadata')
+        kafka.sendException = failure
+
+        when:
+        producer.send('hello')
+
+        then:
+        def e = thrown(TimeoutException)
+        e.is(failure)
+        kafka.transactionAborted()
+        !kafka.closed()
+
+        when:
+        kafka.sendException = null
+        producer.send('again')
+
+        then:
+        kafka.transactionCommitted()
+        kafka.history()[0].value() == 'again'
+    }
+
     static class SlowProducer extends MockProducer<String, String> {
         private boolean timedOut
 

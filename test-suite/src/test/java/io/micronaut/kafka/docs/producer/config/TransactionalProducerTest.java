@@ -87,6 +87,32 @@ class TransactionalProducerTest {
     }
 
     @Test
+    void testFailedCloseDoesNotHideTheFailedCommit() {
+        TimeoutException failure = new TimeoutException("commit timed out");
+        KafkaException closeFailure = new KafkaException("close failed");
+        kafka.commitTransactionException = failure;
+        kafka.closeException = closeFailure;
+
+        assertSame(failure, assertThrows(TimeoutException.class, () -> producer.send("hello")));
+        assertSame(closeFailure, failure.getSuppressed()[0]);
+    }
+
+    @Test
+    void testProducerCanBeUsedAgainAfterAFailedSend() {
+        TimeoutException failure = new TimeoutException("no metadata");
+        kafka.sendException = failure;
+
+        assertSame(failure, assertThrows(TimeoutException.class, () -> producer.send("hello")));
+        assertTrue(kafka.transactionAborted());
+        assertFalse(kafka.closed());
+
+        kafka.sendException = null;
+        producer.send("again");
+        assertTrue(kafka.transactionCommitted());
+        assertEquals("again", kafka.history().get(0).value());
+    }
+
+    @Test
     void testInterruptedCommitIsNotAborted() {
         kafka.commitTransactionException = new InterruptException("commit interrupted");
 

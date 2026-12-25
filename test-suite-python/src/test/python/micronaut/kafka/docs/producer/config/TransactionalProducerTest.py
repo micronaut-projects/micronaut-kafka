@@ -92,6 +92,41 @@ class TransactionalProducerTest:
         assert not kafka.transactionAborted()
         assert kafka.closed()
 
+    @Test
+    def test_failed_close_does_not_hide_the_failed_commit(self):
+        kafka = self.create_kafka_producer()
+        kafka.commitTransactionException = TimeoutException("commit timed out")
+        kafka.closeException = KafkaException("close failed")
+
+        message = None
+        try:
+            TransactionalProducer(kafka).send("hello")
+        except KafkaException as e:
+            message = e.getMessage()
+
+        assert message == "commit timed out"
+
+    @Test
+    def test_producer_can_be_used_again_after_a_failed_send(self):
+        kafka = self.create_kafka_producer()
+        kafka.sendException = TimeoutException("no metadata")
+        producer = TransactionalProducer(kafka)
+
+        message = None
+        try:
+            producer.send("hello")
+        except TimeoutException as e:
+            message = e.getMessage()
+
+        assert message == "no metadata"
+        assert kafka.transactionAborted()
+        assert not kafka.closed()
+
+        kafka.sendException = None
+        producer.send("again")
+        assert kafka.transactionCommitted()
+        assert kafka.history().get(0).value() == "again"
+
     @staticmethod
     def create_kafka_producer() -> MockProducer:
         kafka = MockProducer(True, None, StringSerializer(), StringSerializer())

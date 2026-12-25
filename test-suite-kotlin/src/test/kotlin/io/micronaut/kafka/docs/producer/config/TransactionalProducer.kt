@@ -19,18 +19,20 @@ class TransactionalProducer(
     @Synchronized
     fun send(message: String) {
         producer.beginTransaction() // <2>
+        var committing = false
         try {
             producer.send(ProducerRecord("messages", message))
+            committing = true
             commit() // <3>
         } catch (e: Exception) {
-            if (e is TimeoutException || e is InterruptException) {
-                producer.close(Duration.ZERO) // <4>
-                throw e
-            }
             try {
-                producer.abortTransaction() // <5>
-            } catch (abortFailure: Exception) {
-                e.addSuppressed(abortFailure)
+                if (committing && (e is TimeoutException || e is InterruptException)) {
+                    producer.close(Duration.ZERO) // <4>
+                } else {
+                    producer.abortTransaction() // <5>
+                }
+            } catch (cleanUpFailure: Exception) {
+                e.addSuppressed(cleanUpFailure)
             }
             throw e
         }

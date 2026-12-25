@@ -24,17 +24,19 @@ class TransactionalProducer:
     def send(self, message: str) -> None:
         with self.lock:
             self.producer.beginTransaction()  # <2>
+            committing = False
             try:
                 self.producer.send(ProducerRecord("messages", message))
+                committing = True
                 self._commit()  # <3>
-            except (TimeoutException, InterruptException):
-                self.producer.close(Duration.ZERO)  # <4>
-                raise
-            except Exception:
+            except Exception as e:
                 try:
-                    self.producer.abortTransaction()  # <5>
-                except Exception as abort_failure:
-                    logging.warning("Failed to abort the transaction: %s", abort_failure)
+                    if committing and isinstance(e, (TimeoutException, InterruptException)):
+                        self.producer.close(Duration.ZERO)  # <4>
+                    else:
+                        self.producer.abortTransaction()  # <5>
+                except Exception as clean_up_failure:
+                    logging.warning("Failed to clean up the transaction: %s", clean_up_failure)
                 raise
 
     def _commit(self) -> None:

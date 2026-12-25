@@ -13,8 +13,10 @@ snippet::io.micronaut.kafka.docs.producer.config.TransactionalProducer[tags = 'c
 <1> The injected `Producer` is already initialized for transactions, so `initTransactions()` must not be called again
 <2> Every `send` operation is wrapped in a transaction. A producer has one transaction at a time, so concurrent calls wait for each other
 <3> The transaction is committed once the records are sent. The commit is tried again if it times out
-<4> If it still times out, or is interrupted, the broker may or may not have committed the transaction, so it must not be aborted. The producer is closed and cannot send any more messages
-<5> The transaction is aborted if sending or committing fails for another reason. In both cases the exception is thrown again, so that the caller knows that the transaction was not confirmed
+<4> If the commit still times out, or is interrupted, the broker may or may not have committed the transaction, so it must not be aborted. The producer is closed and cannot send any more messages
+<5> The transaction is aborted if sending fails, or if the commit fails for another reason. The producer can be used again, unless the abort fails too
+
+In both cases the exception is thrown again, so that the caller knows that the transaction was not confirmed.
 
 [NOTE]
 ====
