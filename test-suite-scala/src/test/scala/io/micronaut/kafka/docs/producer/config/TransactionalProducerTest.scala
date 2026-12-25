@@ -61,6 +61,30 @@ class TransactionalProducerTest:
     assertTrue(kafka.closed)
 
   @Test
+  def testFailedCloseDoesNotHideTheFailedCommit(): Unit =
+    val failure = TimeoutException("commit timed out")
+    val closeFailure = KafkaException("close failed")
+    kafka.commitTransactionException = failure
+    kafka.closeException = closeFailure
+
+    assertSame(failure, assertThrows(classOf[TimeoutException], () => producer.send("hello")))
+    assertSame(closeFailure, failure.getSuppressed.head)
+
+  @Test
+  def testProducerCanBeUsedAgainAfterAFailedSend(): Unit =
+    val failure = TimeoutException("no metadata")
+    kafka.sendException = failure
+
+    assertSame(failure, assertThrows(classOf[TimeoutException], () => producer.send("hello")))
+    assertTrue(kafka.transactionAborted)
+    assertFalse(kafka.closed)
+
+    kafka.sendException = null
+    producer.send("again")
+    assertTrue(kafka.transactionCommitted)
+    assertEquals("again", kafka.history.get(0).value)
+
+  @Test
   def testInterruptedCommitIsNotAborted(): Unit =
     kafka.commitTransactionException = InterruptException("commit interrupted")
 

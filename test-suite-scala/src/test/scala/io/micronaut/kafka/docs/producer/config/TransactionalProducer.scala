@@ -19,17 +19,19 @@ class TransactionalProducer(
   // A producer has one transaction at a time, so concurrent calls wait for each other
   def send(message: String): Unit = synchronized {
     producer.beginTransaction() // <2>
+    var committing = false
     try
       producer.send(ProducerRecord("messages", message))
+      committing = true
       commit() // <3>
     catch
-      case e: (TimeoutException | InterruptException) =>
-        // The broker may still complete the commit, so it must not be aborted
-        producer.close(Duration.ZERO)
-        throw e
       case NonFatal(e) =>
-        try producer.abortTransaction() // <4>
-        catch case NonFatal(abortFailure) => e.addSuppressed(abortFailure)
+        try
+          e match
+            // The broker may still complete the commit, so it must not be aborted
+            case _: (TimeoutException | InterruptException) if committing => producer.close(Duration.ZERO)
+            case _ => producer.abortTransaction() // <4>
+        catch case NonFatal(cleanUpFailure) => e.addSuppressed(cleanUpFailure)
         throw e
   }
 

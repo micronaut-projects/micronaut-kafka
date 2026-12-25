@@ -20,7 +20,9 @@ class ListenerExamplesTest:
 
   @Test
   def testBatchListener(): Unit =
-    KafkaContext.run("BatchBookListenerTest", earliest) { _ =>
+    val group = s"batch-${UUID.randomUUID()}"
+    KafkaContext.run("BatchBookListenerTest", earliest, "micronaut.application.name" -> group) { _ =>
+      awaitBothMethods(group, "all-the-books")
       for partition <- 0 to 2 do
         KafkaContext.awaitLog[batch.BookListener](s"Got Book = Volume $partition") {
           KafkaBroker.send("all-the-books", partition, "key", s"""{"title":"Volume $partition"}""")
@@ -39,8 +41,7 @@ class ListenerExamplesTest:
   def testBatchManualCommit(): Unit =
     val group = s"batch-manual-${UUID.randomUUID()}"
     KafkaContext.run("BatchManualAckSpec", "micronaut.application.name" -> group) { _ =>
-      // Each of the two methods owns a partition before the records are sent, so each has to commit its own
-      await().atMost(30, SECONDS).ignoreExceptions().until(() => KafkaBroker.assignedMembers(group, "all-the-books") == 2)
+      awaitBothMethods(group, "all-the-books")
       val sent = (0 to 2).map(KafkaBroker.send("all-the-books", _, "key", """{"title":"The Stand"}"""))
       awaitCommitted(group, sent*)
     }
@@ -64,7 +65,9 @@ class ListenerExamplesTest:
 
   @Test
   def testReactiveListener(): Unit =
-    KafkaContext.run("ReactiveProductListenerTest", earliest) { _ =>
+    val group = s"reactive-${UUID.randomUUID()}"
+    KafkaContext.run("ReactiveProductListenerTest", earliest, "micronaut.application.name" -> group) { _ =>
+      awaitBothMethods(group, "reactive-products")
       for partition <- 0 to 1 do
         KafkaContext.awaitLog[reactive.ProductListener](s"Got Product - Shoe $partition by Nike") {
           KafkaBroker.send("reactive-products", partition, "Nike", s"""{"name":"Shoe $partition","quantity":1}""")
@@ -97,7 +100,9 @@ class ListenerExamplesTest:
 
   @Test
   def testSendTo(): Unit =
-    KafkaContext.run("SendToProductListenerTest") { _ =>
+    val group = s"sendto-${UUID.randomUUID()}"
+    KafkaContext.run("SendToProductListenerTest", "micronaut.application.name" -> group) { _ =>
+      awaitBothMethods(group, "sendto-products")
       for partition <- 0 to 1 do
         KafkaContext.awaitLog[sendto.QuantityListener](s"Got quantity - ${partition + 100} by Adidas") {
           KafkaBroker.send("sendto-products", partition, "Adidas", s"""{"name":"Shoe","quantity":${partition + 100}}""")
@@ -114,6 +119,10 @@ class ListenerExamplesTest:
       assertEquals(listener.ids.get(0)._1, listener.ids.get(0)._2)
       assertNotEquals(listener.ids.get(0), listener.ids.get(1))
     }
+
+  /** Waits until both methods of a listener own a partition, so that each has to handle its own records. */
+  private def awaitBothMethods(group: String, topic: String): Unit =
+    await().atMost(30, SECONDS).ignoreExceptions().until(() => KafkaBroker.assignedMembers(group, topic) == 2)
 
   /** Waits until the group has committed these records, which were sent to one topic. */
   private def awaitCommitted(group: String, records: RecordMetadata*): Unit =
