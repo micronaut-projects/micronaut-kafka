@@ -621,6 +621,28 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     @Test
+    void theCommitFailsIfASuccessfulRecordCannotBeSentAgain() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(true);
+        expired.commitTransactionException = new InvalidPidMappingException("expired");
+        SenderThreadProducer replacement = new RejectingProducer();
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        Future<RecordMetadata> sent = producer.send(message("rejected"));
+        producer.sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group"));
+        assertNotNull(sent.get());
+
+        KafkaException failure = assertThrows(KafkaException.class, producer::commitTransaction);
+
+        assertEquals("send failed", failure.getCause().getMessage());
+        assertThrows(KafkaException.class, producer::commitTransaction);
+        assertFalse(replacement.transactionCommitted());
+        producer.abortTransaction();
+        producer.beginTransaction();
+        producer.commitTransaction();
+        assertTrue(replacement.transactionCommitted());
+        assertEquals(List.of(), replacement.consumerGroupOffsetsHistory());
+    }
+
+    @Test
     void aTransactionDoesNotGetTheOffsetsOfThePreviousOne() {
         SenderThreadProducer expired = new SenderThreadProducer(true);
         SenderThreadProducer replacement = new SenderThreadProducer(true);

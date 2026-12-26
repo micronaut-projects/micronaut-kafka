@@ -79,6 +79,10 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
      */
     private final List<TransactionOffsets> transactionOffsets = new ArrayList<>();
     private @Nullable Producer<K, V> offsetsProducer;
+    /**
+     * Guarded by {@link #stateLock}. Why a record that had already succeeded could not be sent again by the last replay.
+     */
+    private @Nullable Exception replayFailure;
     private @Nullable ExecutorService recoveryExecutor;
     /**
      * The last callbacks that a recovery has started. Only the recovery thread uses this field.
@@ -136,6 +140,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
         TransactionOffsets added = new TransactionOffsets(new HashMap<>(offsets), groupMetadata);
         runAfterPendingSends(current -> {
+            checkReplay();
             addMissingOffsets(current);
             current.sendOffsetsToTransaction(offsets, groupMetadata);
             synchronized (this) {
@@ -148,9 +153,23 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     @Override
     public void commitTransaction() {
         runAfterPendingSends(current -> {
+            checkReplay();
             addMissingOffsets(current);
             current.commitTransaction();
         }, true);
+    }
+
+    /**
+     * The future of a record that had already succeeded can't report that it is missing in the replayed transaction.
+     */
+    private void checkReplay() {
+        Exception failure;
+        synchronized (stateLock) {
+            failure = replayFailure;
+        }
+        if (failure != null) {
+            throw new KafkaException("A record of the transaction could not be sent again", failure);
+        }
     }
 
     /**
@@ -458,6 +477,9 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             }
             // Here, so that a recovery can't start in between and send it again
             if (!pendingSend.claim()) {
+                if (exception != null) {
+                    replayFailure = exception;
+                }
                 return null;
             }
         }
@@ -534,6 +556,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         // First, so that the sends that fail because the previous producer is closed are ignored, and not completed
         synchronized (stateLock) {
             generation++;
+            replayFailure = null;
         }
         Producer<K, V> current = replaceProducer();
         current.beginTransaction();
@@ -578,6 +601,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         synchronized (stateLock) {
             inTransaction = true;
             generation++;
+            replayFailure = null;
         }
         transactionNumber++;
         clearTransaction();
