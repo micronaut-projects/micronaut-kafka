@@ -361,6 +361,44 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     @Test
+    void aCallbackCanAbortTheTransactionThatIsReplayed() {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer replacement = new SenderThreadProducer(false) {
+            @Override
+            public synchronized Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback) {
+                if (record.value().equals("rejected")) {
+                    throw new KafkaException("send failed");
+                }
+                return super.send(record, callback);
+            }
+
+            @Override
+            public void flush() {
+                // the abort leaves the other sends without a result
+            }
+        };
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        CompletableFuture<Exception> callback = new CompletableFuture<>();
+        CompletableFuture<Future<RecordMetadata>> fromCallback = new CompletableFuture<>();
+        Future<RecordMetadata> accepted = producer.send(message("accepted"), (metadata, exception) -> {
+            throw new IllegalStateException("from the callback");
+        });
+        producer.send(message("rejected"), (metadata, exception) -> {
+            fromCallback.complete(producer.send(message("new")));
+            producer.abortTransaction();
+        });
+        Future<RecordMetadata> last = producer.send(message("last"), (metadata, exception) -> callback.complete(exception));
+
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+
+        assertInstanceOf(TransactionAbortedException.class, callback.join());
+        for (Future<RecordMetadata> send : List.of(accepted, last, fromCallback.join())) {
+            ExecutionException failure = assertThrows(ExecutionException.class, send::get);
+            assertInstanceOf(TransactionAbortedException.class, failure.getCause());
+        }
+    }
+
+    @Test
     void aCallbackCanCallTheProducerWhileTheTransactionIsAborted() {
         SenderThreadProducer kafka = new SenderThreadProducer(false);
         Producer<String, String> producer = startTransaction(kafka);
@@ -440,14 +478,25 @@ class RecoveringTransactionalProducerLockTest {
                 work.run();
                 return;
             }
-            Thread thread = new Thread(work, "sender");
+            CompletableFuture<Void> result = new CompletableFuture<>();
+            Thread thread = new Thread(() -> {
+                try {
+                    work.run();
+                    result.complete(null);
+                } catch (Throwable e) {
+                    result.completeExceptionally(e);
+                }
+            }, "sender");
             thread.setDaemon(true);
             sender = thread;
             thread.start();
             try {
                 thread.join();
+                result.get();
             } catch (InterruptedException e) {
                 throw new InterruptException(e);
+            } catch (ExecutionException e) {
+                throw new AssertionError("The sender thread failed", e.getCause());
             }
         }
     }
