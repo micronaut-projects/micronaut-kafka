@@ -604,6 +604,41 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     @Test
+    void theOffsetsOfTheCallAreSentIfACallbackChangesThem() throws Exception {
+        SenderThreadProducer kafka = new SenderThreadProducer(false);
+        Producer<String, String> producer = startTransaction(kafka);
+        sendOffsetsThatACallbackChanges(producer, kafka);
+
+        producer.commitTransaction();
+
+        assertEquals(List.of(Map.of("group", offsets(1))), kafka.consumerGroupOffsetsHistory());
+    }
+
+    @Test
+    void theOffsetsOfTheCallAreAddedAgainIfACallbackChangesThem() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        expired.commitTransactionException = new InvalidPidMappingException("expired");
+        SenderThreadProducer replacement = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        sendOffsetsThatACallbackChanges(producer, expired);
+
+        producer.commitTransaction();
+
+        assertEquals(List.of(Map.of("group", offsets(1))), replacement.consumerGroupOffsetsHistory());
+    }
+
+    private static void sendOffsetsThatACallbackChanges(Producer<String, String> producer, SenderThreadProducer kafka) throws Exception {
+        Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>(offsets(1));
+        CompletableFuture<Void> added = new CompletableFuture<>();
+        producer.send(message("first"), (metadata, exception) -> {
+            startAndAwaitWaiting(() -> producer.sendOffsetsToTransaction(offsets, new ConsumerGroupMetadata("group")), added);
+            offsets.putAll(offsets(2));
+        });
+        kafka.onSenderThread(kafka::completeNext);
+        added.get();
+    }
+
+    @Test
     void theCommitFailsIfTheOffsetsCannotBeAddedAgain() {
         CommitFailedException failure = new CommitFailedException("rebalanced");
         SenderThreadProducer expired = new SenderThreadProducer(true);
@@ -736,18 +771,18 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     /**
-     * Commits on another thread, and returns once the commit waits. Called by the callback of the only send: its future
-     * is done, so the commit can only wait for the callback.
+     * Runs the operation on another thread, and returns once it waits. Called by the callback of the only send: its
+     * future is done, so the operation can only wait for the callback.
      */
-    private static void startCommitAndAwaitWaiting(Producer<String, String> producer, CompletableFuture<Void> committed) {
+    private static void startAndAwaitWaiting(Runnable operation, CompletableFuture<Void> ended) {
         Thread thread = new Thread(() -> {
             try {
-                producer.commitTransaction();
-                committed.complete(null);
+                operation.run();
+                ended.complete(null);
             } catch (Throwable e) {
-                committed.completeExceptionally(e);
+                ended.completeExceptionally(e);
             }
-        }, "commit");
+        }, "transaction");
         thread.setDaemon(true);
         thread.start();
         Awaitility.await().until(() -> thread.getState() == Thread.State.WAITING);
@@ -767,7 +802,7 @@ class RecoveringTransactionalProducerLockTest {
         Producer<String, String> producer = startTransaction(kafka);
         CompletableFuture<Void> committed = new CompletableFuture<>();
         producer.send(message("first"), (metadata, exception) -> {
-            startCommitAndAwaitWaiting(producer, committed);
+            startAndAwaitWaiting(producer::commitTransaction, committed);
             producer.send(message("rejected"));
         });
 
@@ -813,7 +848,7 @@ class RecoveringTransactionalProducerLockTest {
         Producer<String, String> producer = startTransaction(kafka);
         CompletableFuture<Void> committed = new CompletableFuture<>();
         producer.send(message("first"), (metadata, exception) -> {
-            startCommitAndAwaitWaiting(producer, committed);
+            startAndAwaitWaiting(producer::commitTransaction, committed);
             producer.abortTransaction();
             producer.beginTransaction();
         });

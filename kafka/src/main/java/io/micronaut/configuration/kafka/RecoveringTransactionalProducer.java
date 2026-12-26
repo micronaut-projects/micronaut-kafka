@@ -138,11 +138,12 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
 
     @Override
     public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
+        // A copy, because the caller may change the map while this waits for the sends, and a replay needs the same offsets
         TransactionOffsets added = new TransactionOffsets(new HashMap<>(offsets), groupMetadata);
         runAfterPendingSends(current -> {
             checkReplay();
             addMissingOffsets(current);
-            current.sendOffsetsToTransaction(offsets, groupMetadata);
+            current.sendOffsetsToTransaction(added.offsets(), added.groupMetadata());
             synchronized (this) {
                 transactionOffsets.add(added);
                 offsetsProducer = current;
