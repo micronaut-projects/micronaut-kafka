@@ -136,12 +136,10 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             }
             boolean done = false;
             while (!done) {
-                List<PendingSend<K, V>> awaitedSends = awaitPendingSends();
+                List<PendingSend<K, V>> awaitedSends = awaitPendingSends(expectedTransaction);
                 synchronized (this) {
                     checkNotAborting();
-                    if (transactionNumber != expectedTransaction) {
-                        throw new IllegalStateException("The transaction has ended, and another one has begun");
-                    }
+                    checkTransaction(expectedTransaction);
                     // The callbacks may have sent other records. They may have failed, and the client waits for them while
                     // this thread holds the monitor, which their callbacks may need. So wait for them first
                     if (awaitedSends.equals(pendingSends)) {
@@ -464,6 +462,12 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         }
     }
 
+    private void checkTransaction(long expectedTransaction) {
+        if (transactionNumber != expectedTransaction) {
+            throw new IllegalStateException("The transaction has ended, and another one has begun");
+        }
+    }
+
     private void setAborting(boolean value) {
         synchronized (stateLock) {
             aborting = value;
@@ -548,10 +552,11 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     /**
      * @return The sends, which have all succeeded
      */
-    private List<PendingSend<K, V>> awaitPendingSends() {
+    private List<PendingSend<K, V>> awaitPendingSends(long expectedTransaction) {
         List<PendingSend<K, V>> sends;
         synchronized (this) {
             checkNotAborting();
+            checkTransaction(expectedTransaction);
             sends = List.copyOf(pendingSends);
         }
         try {
