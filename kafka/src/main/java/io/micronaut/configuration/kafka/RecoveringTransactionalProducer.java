@@ -62,6 +62,8 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private @Nullable Producer<K, V> producer;
     private boolean closed;
     private boolean inTransaction;
+    // The producer of the transaction was replaced, and the transaction was not started again
+    private boolean transactionLost;
     private long generation;
 
     public RecoveringTransactionalProducer(Supplier<Producer<K, V>> producerSupplier, @Nullable String transactionalId) {
@@ -79,6 +81,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         try {
             currentProducer().beginTransaction();
             inTransaction = true;
+            transactionLost = false;
             pendingSends.clear();
             generation++;
         } catch (RuntimeException e) {
@@ -88,6 +91,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             Producer<K, V> current = replaceProducer();
             current.beginTransaction();
             inTransaction = true;
+            transactionLost = false;
             pendingSends.clear();
             generation++;
         }
@@ -127,8 +131,12 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     @Override
     public synchronized void abortTransaction() {
         try {
-            currentProducer().abortTransaction();
+            // The current producer, if there is one, knows nothing of a transaction that was lost
+            if (closed || !transactionLost) {
+                currentProducer().abortTransaction();
+            }
         } finally {
+            transactionLost = false;
             completeTransaction();
         }
     }
@@ -204,10 +212,20 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             throw new IllegalStateException("Producer is already closed");
         }
         if (producer == null) {
-            producer = producerSupplier.get();
-            producer.initTransactions();
+            producer = createProducer();
         }
         return producer;
+    }
+
+    private Producer<K, V> createProducer() {
+        Producer<K, V> created = producerSupplier.get();
+        try {
+            created.initTransactions();
+        } catch (RuntimeException | Error e) {
+            closeProducer(created, Duration.ZERO);
+            throw e;
+        }
+        return created;
     }
 
     private void dispatchSend(long currentGeneration, PendingSend<K, V> pendingSend) {
@@ -306,6 +324,8 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         Producer<K, V> current = replaceProducer();
         generation++;
         current.beginTransaction();
+        // Before the sends, because their callbacks may abort the transaction
+        transactionLost = false;
         for (PendingSend<K, V> pendingSend : pendingSends) {
             dispatchSend(generation, pendingSend);
         }
@@ -314,10 +334,16 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
 
     private Producer<K, V> replaceProducer() {
         Producer<K, V> previous = producer;
-        producer = producerSupplier.get();
-        producer.initTransactions();
-        closeProducer(previous, Duration.ZERO);
-        return producer;
+        // If the replacement fails, the next operation creates another one
+        producer = null;
+        transactionLost = true;
+        try {
+            Producer<K, V> replacement = createProducer();
+            producer = replacement;
+            return replacement;
+        } finally {
+            closeInBackground(previous);
+        }
     }
 
     private void completeTransaction() {
@@ -359,6 +385,16 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         return false;
     }
 
+    /**
+     * Closes a replaced producer. That waits for its sender thread, which may be running a callback that needs the
+     * monitor, and the caller holds the monitor. Nothing depends on the replaced producer, so don't wait for it.
+     */
+    private static void closeInBackground(@Nullable Producer<?, ?> producer) {
+        if (producer != null) {
+            Thread.ofVirtual().name("kafka-transactional-close").start(() -> closeProducer(producer, Duration.ZERO));
+        }
+    }
+
     private static void closeProducer(@Nullable Producer<?, ?> producer, Duration timeout) {
         if (producer == null) {
             return;
@@ -366,7 +402,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         try {
             producer.close(timeout);
         } catch (Exception e) {
-            LOG.debug("Error closing expired transactional producer: {}", e.getMessage(), e);
+            LOG.debug("Error closing transactional producer: {}", e.getMessage(), e);
         }
     }
 
