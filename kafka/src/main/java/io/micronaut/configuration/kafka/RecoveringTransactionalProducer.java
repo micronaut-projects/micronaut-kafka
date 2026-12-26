@@ -128,12 +128,12 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         try {
             boolean done = false;
             while (!done) {
-                awaitPendingSends();
+                List<PendingSend<K, V>> awaitedSends = awaitPendingSends();
                 synchronized (this) {
                     checkNotAborting();
-                    // The callbacks may have sent other records. The client waits for those while this thread holds the
-                    // monitor, and their callbacks may need it, so wait for them first
-                    if (pendingSends.stream().allMatch(this::hasEnded)) {
+                    // The callbacks may have sent other records. They may have failed, and the client waits for them while
+                    // this thread holds the monitor, which their callbacks may need. So wait for them first
+                    if (awaitedSends.equals(pendingSends)) {
                         runWithRecovery(operation, notifications);
                         if (completesTransaction) {
                             completeTransaction();
@@ -373,7 +373,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         }
         runRecoveryCallbacks(notifications);
         if (replacement != null) {
-            flushReplayedSends(replacement);
+            flushInBackground(replacement);
         }
     }
 
@@ -391,14 +391,18 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     }
 
     /**
-     * The sends may have been flushed before they were sent again, so don't leave them in a batch.
+     * The sends may have been flushed before they were sent again, so don't leave them in a batch. The flush waits for
+     * their callbacks, which may wait for a send that needs another recovery, so it must not block the recovery thread.
      */
-    private void flushReplayedSends(Producer<K, V> replacement) {
-        try {
-            replacement.flush();
-        } catch (KafkaException e) {
-            LOG.debug("Error flushing the replayed sends of transactional producer [{}]: {}", transactionalId, e.getMessage(), e);
-        }
+    private void flushInBackground(Producer<K, V> replacement) {
+        Thread.ofVirtual().name("kafka-transactional-flush").start(() -> {
+            try {
+                replacement.flush();
+            } catch (RuntimeException e) {
+                // Such as when it was closed in the meantime
+                LOG.debug("Error flushing the replayed sends of transactional producer [{}]: {}", transactionalId, e.getMessage(), e);
+            }
+        });
     }
 
     private ExecutorService recoveryExecutor() {
@@ -509,13 +513,9 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     }
 
     /**
-     * @return Whether the send has a result, and its callback has ended unless this thread is in a callback itself
+     * @return The sends, which have all succeeded
      */
-    private boolean hasEnded(PendingSend<K, V> send) {
-        return inCallback.get() == null ? send.notified().getCount() == 0 : send.future().isDone();
-    }
-
-    private void awaitPendingSends() {
+    private List<PendingSend<K, V>> awaitPendingSends() {
         List<PendingSend<K, V>> sends;
         synchronized (this) {
             checkNotAborting();
@@ -531,6 +531,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                     send.notified().await();
                 }
             }
+            return sends;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new KafkaException("Interrupted while awaiting transactional send completion", e);

@@ -445,6 +445,62 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     @Test
+    void commitReportsTheFailedSendsOfCallbacks() throws Exception {
+        SenderThreadProducer kafka = new RejectingProducer();
+        Producer<String, String> producer = startTransaction(kafka);
+        CountDownLatch committing = new CountDownLatch(1);
+        producer.send(message("first"), (metadata, exception) -> {
+            try {
+                committing.await();
+                // enough for the commit to wait for this callback
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                throw new InterruptException(e);
+            }
+            producer.send(message("rejected"));
+        });
+        CompletableFuture<Void> committed = CompletableFuture.runAsync(() -> {
+            committing.countDown();
+            producer.commitTransaction();
+        });
+
+        kafka.onSenderThread(kafka::completeNext);
+
+        ExecutionException failure = assertThrows(ExecutionException.class, committed::get);
+        assertEquals("send failed", failure.getCause().getMessage());
+        assertFalse(kafka.transactionCommitted());
+    }
+
+    @Test
+    void aCallbackCanWaitForASendThatNeedsASecondRecovery() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer expiredAgain = new SenderThreadProducer(false) {
+            @Override
+            public void flush() {
+                onSenderThread(() -> {
+                    errorNext(new InvalidPidMappingException("expired"));
+                    completeNext();
+                });
+            }
+        };
+        SenderThreadProducer replacement = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, expiredAgain, replacement);
+        Future<RecordMetadata> first = producer.send(message("first"));
+        CompletableFuture<RecordMetadata> fromCallback = new CompletableFuture<>();
+        producer.send(message("second"), (metadata, exception) -> {
+            try {
+                fromCallback.complete(first.get());
+            } catch (InterruptedException | ExecutionException e) {
+                fromCallback.completeExceptionally(e);
+            }
+        });
+
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+
+        assertNotNull(fromCallback.get());
+    }
+
+    @Test
     void aSendCannotBeCancelled() throws Exception {
         SenderThreadProducer expired = new SenderThreadProducer(false);
         SenderThreadProducer replacement = new SenderThreadProducer(true);
