@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -129,6 +130,16 @@ class TransactionalProducerCacheTest {
     }
 
     @Test
+    void producersWithoutManagedTransactionsAreSeparatedByTheIdOfTheProperties() {
+        InjectedWithoutTransactionalId injected = context.getBean(InjectedWithoutTransactionalId.class);
+
+        assertNotSame(injected.first, injected.second);
+        assertSame(injected.first, injected.firstAgain);
+        assertEquals(List.of("tx-1", "tx-2"), createdIds);
+        assertFalse(((MockProducer<String, String>) injected.first).transactionInitialized());
+    }
+
+    @Test
     void idsThatAreTheSameForKafkaHaveOneProducer() {
         // Kafka trims the id
         assertSame(transactionalProducer("client", "tx-1"), transactionalProducer("client", "tx-1 "));
@@ -145,6 +156,8 @@ class TransactionalProducerCacheTest {
 
         transactionalProducer("client", "tx-1");
         transactionalProducer("configured", "tx-1");
+        // not known yet, and the configured id applies to all requests
+        transactionalProducer("configured", "tx-2");
 
         assertEquals(created, configurations.get());
     }
@@ -230,6 +243,22 @@ class TransactionalProducerCacheTest {
                                    properties = @Property(name = "transactional.id", value = "tx-2")) Producer<String, String> second) {
             this.first = first;
             this.second = second;
+        }
+    }
+
+    @Requires(property = "spec.name", value = "TransactionalProducerCacheTest")
+    @Singleton
+    static class InjectedWithoutTransactionalId {
+        final Producer<String, String> first;
+        final Producer<String, String> second;
+        final Producer<String, String> firstAgain;
+
+        InjectedWithoutTransactionalId(@KafkaClient(id = "client", properties = @Property(name = "transactional.id", value = "tx-1")) Producer<String, String> first,
+                                       @KafkaClient(id = "client", properties = @Property(name = "transactional.id", value = "tx-2")) Producer<String, String> second,
+                                       @KafkaClient(id = "client", properties = @Property(name = "transactional.id", value = "tx-1")) Producer<String, String> firstAgain) {
+            this.first = first;
+            this.second = second;
+            this.firstAgain = firstAgain;
         }
     }
 

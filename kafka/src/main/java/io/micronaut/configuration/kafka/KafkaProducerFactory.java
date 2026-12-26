@@ -64,7 +64,7 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
     private static final Logger LOG = LoggerFactory.getLogger(KafkaProducerFactory.class);
     private static final String TRANSACTIONAL_ID = "transactionalId";
     private final Map<ClientKey, Producer> clients = new ConcurrentHashMap<>();
-    // The transactional producers by requested id. The configuration may give them another id, which is the key above
+    // The transactional producers by requested id, or without an id if the configuration sets it for all requests
     private final Map<ClientKey, Producer> requestedClients = new ConcurrentHashMap<>();
     private final BeanContext beanContext;
     private final SerdeRegistry serdeRegistry;
@@ -164,15 +164,20 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
 
     @SuppressWarnings("unchecked")
     private <T> T getKafkaProducer(@Nullable String id, @Nullable String transactionalId, Argument<?> keyType, Argument<?> valueType, boolean transactional, @Nullable Map<String, String> props) {
-        if (!transactional) {
-            return (T) clients.computeIfAbsent(clientKey(id, null, keyType, valueType, false), key ->
-                createConfiguredProducer(findProducerConfig(id), id, null, keyType, valueType, props));
-        }
         final boolean idFromProperties = props != null && props.containsKey(ProducerConfig.TRANSACTIONAL_ID_CONFIG);
         final String requestedId = trim(idFromProperties ? props.get(ProducerConfig.TRANSACTIONAL_ID_CONFIG) : transactionalId);
+        if (!transactional) {
+            // The application initializes the transactions itself if there is an id in the properties
+            return (T) clients.computeIfAbsent(clientKey(id, requestedId, keyType, valueType, false), key ->
+                createConfiguredProducer(findProducerConfig(id), id, null, keyType, valueType, props));
+        }
         final ClientKey requestedKey = clientKey(id, requestedId, keyType, valueType, true);
+        final ClientKey configuredKey = clientKey(id, null, keyType, valueType, true);
         // Without creating configuration beans, because listeners look up their producer for each message
         Producer<?, ?> producer = idFromProperties ? clients.get(requestedKey) : requestedClients.get(requestedKey);
+        if (producer == null && !idFromProperties) {
+            producer = requestedClients.get(configuredKey);
+        }
         if (producer != null) {
             return (T) producer;
         }
@@ -189,11 +194,12 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
             recovering.initTransactions();
             return recovering;
         });
-        if (!idFromProperties) {
+        if (!idFromProperties && effectiveId != null) {
             synchronized (clients) {
                 // Unless it was closed in the meantime
                 if (clients.get(effectiveKey) == producer) {
-                    requestedClients.put(requestedKey, producer);
+                    // Not by requested id if the configuration sets it, because there may be any number of those
+                    requestedClients.put(configuredId == null ? requestedKey : configuredKey, producer);
                 }
             }
         }
