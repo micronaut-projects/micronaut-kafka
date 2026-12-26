@@ -23,3 +23,9 @@ snippet::io.micronaut.kafka.docs.producer.config.TransactionalProducer[tags = 'c
 
 snippet::io.micronaut.kafka.docs.producer.config.RandomTransactionalIdClient[tags = 'clazz']
 ====
+
+A transactional `Producer` that is shared between threads, such as one of the api:configuration.kafka.TransactionalProducerRegistry[], has only one transaction at a time. The threads that share it must follow these rules:
+
+* Calls to `beginTransaction()`, `sendOffsetsToTransaction()`, `commitTransaction()` and `abortTransaction()` must not overlap. An overlapping call can fail with an `IllegalStateException`.
+* `send()` fails with an `IllegalStateException` while the transaction is being committed. It can be called while `sendOffsetsToTransaction()` runs.
+* The callback of a `send()` can send other records under the same rules. It must not call `flush()` or the methods that send offsets, commit or abort, because they wait for the thread that usually runs the callbacks.
