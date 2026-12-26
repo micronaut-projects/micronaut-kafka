@@ -181,28 +181,38 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
         final Object configuredId = idFromProperties ? null : config.getConfig().get(ProducerConfig.TRANSACTIONAL_ID_CONFIG);
         final String effectiveId = configuredId == null ? requestedId : trim(configuredId.toString());
         final ClientKey effectiveKey = clientKey(id, effectiveId, keyType, valueType, transactional);
-        producer = clients.computeIfAbsent(effectiveKey, key -> {
-            if (!transactional) {
-                // The application initializes the transactions itself if there is an id
-                return createConfiguredProducer(config, id, null, keyType, valueType, props);
-            }
-            Producer<?, ?> recovering = new RecoveringTransactionalProducer<>(
-                () -> createConfiguredProducer(config, id, effectiveId, keyType, valueType, props),
-                effectiveId
-            );
-            recovering.initTransactions();
-            return recovering;
-        });
+        producer = clients.computeIfAbsent(effectiveKey, key -> transactional
+            ? createRecoveringProducer(config, id, effectiveId, keyType, valueType, props)
+            // The application initializes the transactions itself if there is an id
+            : createConfiguredProducer(config, id, null, keyType, valueType, props));
         if (!idFromProperties && (effectiveId != null || !transactional)) {
-            synchronized (clients) {
-                // Unless it was closed in the meantime
-                if (clients.get(effectiveKey) == producer) {
-                    // Not by requested id if the configuration sets it, because there may be any number of those
-                    requestedClients.put(configuredId == null ? requestedKey : configuredKey, producer);
-                }
-            }
+            // Not by requested id if the configuration sets it, because there may be any number of those
+            addRequestedClient(configuredId == null ? requestedKey : configuredKey, effectiveKey, producer);
         }
         return (T) producer;
+    }
+
+    private void addRequestedClient(ClientKey requestedKey, ClientKey effectiveKey, Producer<?, ?> producer) {
+        synchronized (clients) {
+            // Unless it was closed in the meantime
+            if (clients.get(effectiveKey) == producer) {
+                requestedClients.put(requestedKey, producer);
+            }
+        }
+    }
+
+    private Producer<?, ?> createRecoveringProducer(AbstractKafkaProducerConfiguration<?, ?> config,
+                                                    @Nullable String clientId,
+                                                    @Nullable String transactionalId,
+                                                    Argument<?> keyType,
+                                                    Argument<?> valueType,
+                                                    @Nullable Map<String, String> props) {
+        Producer<?, ?> recovering = new RecoveringTransactionalProducer<>(
+            () -> createConfiguredProducer(config, clientId, transactionalId, keyType, valueType, props),
+            transactionalId
+        );
+        recovering.initTransactions();
+        return recovering;
     }
 
     private static ClientKey clientKey(@Nullable String id, @Nullable String transactionalId, Argument<?> keyType, Argument<?> valueType, boolean transactional) {
