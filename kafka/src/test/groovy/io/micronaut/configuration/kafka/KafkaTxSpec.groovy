@@ -13,6 +13,7 @@ import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.common.serialization.IntegerSerializer
 import org.apache.kafka.common.serialization.StringSerializer
+import spock.lang.Timeout
 
 import java.util.stream.Collectors
 import java.util.stream.Stream
@@ -110,6 +111,38 @@ class KafkaTxSpec extends AbstractKafkaContainerSpec {
         conditions.eventually {
             idempotenceNumbersCollector.numbers.size() == 30
         }
+    }
+
+    @Timeout(60)
+    void "should flush, abort and close with pending sends"() {
+        given:
+        TransactionalProducerRegistry registry = context.getBean(TransactionalProducerRegistry)
+        def producer = registry.getTransactionalProducer("tx-pending", "tx-pending", Argument.of(String), Argument.of(String))
+
+        when:
+        producer.beginTransaction()
+        def flushed = (1..100).collect { producer.send(new ProducerRecord<String, String>("tx-pending", "flushed $it".toString())) }
+        producer.flush()
+
+        then:
+        flushed.every { it.done }
+
+        when:
+        producer.commitTransaction()
+        producer.beginTransaction()
+        def aborted = (1..100).collect { producer.send(new ProducerRecord<String, String>("tx-pending", "aborted $it".toString())) }
+        producer.abortTransaction()
+
+        then:
+        aborted.every { it.done }
+
+        when:
+        producer.beginTransaction()
+        def closed = (1..100).collect { producer.send(new ProducerRecord<String, String>("tx-pending", "closed $it".toString())) }
+        registry.close(producer)
+
+        then:
+        closed.every { it.done }
     }
 
     void "should inject a transactional producer"() {
