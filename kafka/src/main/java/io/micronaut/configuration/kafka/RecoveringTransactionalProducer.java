@@ -572,8 +572,12 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private Producer<K, V> replaceProducer() {
         Producer<K, V> previous = producer;
         producer = producerSupplier.get();
-        producer.initTransactions();
-        closeInBackground(previous);
+        try {
+            producer.initTransactions();
+        } finally {
+            // Also if that fails, because nothing refers to the previous producer any more
+            closeInBackground(previous);
+        }
         return producer;
     }
 

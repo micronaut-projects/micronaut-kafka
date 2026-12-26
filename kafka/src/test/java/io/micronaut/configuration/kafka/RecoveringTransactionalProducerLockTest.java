@@ -740,6 +740,7 @@ class RecoveringTransactionalProducerLockTest {
 
         assertSame(failure, assertThrows(ExecutionException.class, sent.get()::get).getCause());
         assertSame(failure, callback.join());
+        Awaitility.await().until(expired::closed);
     }
 
     @Test
