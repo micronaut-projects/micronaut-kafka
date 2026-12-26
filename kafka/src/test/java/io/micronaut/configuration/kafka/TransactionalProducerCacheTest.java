@@ -140,6 +140,16 @@ class TransactionalProducerCacheTest {
     }
 
     @Test
+    void producersWithoutManagedTransactionsShareTheConfiguredId() {
+        InjectedWithConfiguredId injected = context.getBean(InjectedWithConfiguredId.class);
+
+        assertSame(injected.configured, injected.byProperty);
+        assertSame(injected.configured, context.getBean(ProducerRegistry.class).getProducer("configured", Argument.STRING, Argument.STRING));
+        assertNotSame(injected.configured, injected.other);
+        assertEquals(List.of("configured-tx", "tx-1"), createdIds);
+    }
+
+    @Test
     void idsThatAreTheSameForKafkaHaveOneProducer() {
         // Kafka trims the id
         assertSame(transactionalProducer("client", "tx-1"), transactionalProducer("client", "tx-1 "));
@@ -259,6 +269,22 @@ class TransactionalProducerCacheTest {
             this.first = first;
             this.second = second;
             this.firstAgain = firstAgain;
+        }
+    }
+
+    @Requires(property = "spec.name", value = "TransactionalProducerCacheTest")
+    @Singleton
+    static class InjectedWithConfiguredId {
+        final Producer<String, String> configured;
+        final Producer<String, String> byProperty;
+        final Producer<String, String> other;
+
+        InjectedWithConfiguredId(@KafkaClient("configured") Producer<String, String> configured,
+                                 @KafkaClient(id = "configured", properties = @Property(name = "transactional.id", value = "configured-tx")) Producer<String, String> byProperty,
+                                 @KafkaClient(id = "configured", properties = @Property(name = "transactional.id", value = "tx-1")) Producer<String, String> other) {
+            this.configured = configured;
+            this.byProperty = byProperty;
+            this.other = other;
         }
     }
 
