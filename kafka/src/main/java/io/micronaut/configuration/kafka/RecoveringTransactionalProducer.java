@@ -38,6 +38,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -72,6 +73,12 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
      */
     private final Object stateLock = new Object();
     private final List<PendingSend<K, V>> pendingSends = new ArrayList<>();
+    /**
+     * Guarded by the monitor. The offsets that were added to the transaction, and the producer that has them. After a
+     * replay that is not the current producer, and they have to be added again before the commit.
+     */
+    private final List<TransactionOffsets> transactionOffsets = new ArrayList<>();
+    private @Nullable Producer<K, V> offsetsProducer;
     private @Nullable ExecutorService recoveryExecutor;
     /**
      * The last callbacks that a recovery has started. Only the recovery thread uses this field.
@@ -127,12 +134,43 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
 
     @Override
     public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
-        runAfterPendingSends(current -> current.sendOffsetsToTransaction(offsets, groupMetadata), false);
+        TransactionOffsets added = new TransactionOffsets(new HashMap<>(offsets), groupMetadata);
+        runAfterPendingSends(current -> {
+            addMissingOffsets(current);
+            current.sendOffsetsToTransaction(offsets, groupMetadata);
+            synchronized (this) {
+                transactionOffsets.add(added);
+                offsetsProducer = current;
+            }
+        }, false);
     }
 
     @Override
     public void commitTransaction() {
-        runAfterPendingSends(Producer::commitTransaction, true);
+        runAfterPendingSends(current -> {
+            addMissingOffsets(current);
+            current.commitTransaction();
+        }, true);
+    }
+
+    /**
+     * Adds the offsets of the transaction again if it was replayed. The caller doesn't hold the monitor, because the
+     * client waits for its sender thread.
+     */
+    private void addMissingOffsets(Producer<K, V> current) {
+        List<TransactionOffsets> missing;
+        synchronized (this) {
+            if (offsetsProducer == current) {
+                return;
+            }
+            missing = List.copyOf(transactionOffsets);
+        }
+        for (TransactionOffsets offsets : missing) {
+            current.sendOffsetsToTransaction(offsets.offsets(), offsets.groupMetadata());
+        }
+        synchronized (this) {
+            offsetsProducer = current;
+        }
     }
 
     /**
@@ -542,14 +580,20 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             generation++;
         }
         transactionNumber++;
-        pendingSends.clear();
+        clearTransaction();
     }
 
     private void completeTransaction() {
         synchronized (stateLock) {
             inTransaction = false;
         }
+        clearTransaction();
+    }
+
+    private void clearTransaction() {
         pendingSends.clear();
+        transactionOffsets.clear();
+        offsetsProducer = null;
     }
 
     /**
@@ -720,6 +764,9 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         public boolean cancel(boolean mayInterruptIfRunning) {
             return false;
         }
+    }
+
+    private record TransactionOffsets(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
     }
 
     @FunctionalInterface

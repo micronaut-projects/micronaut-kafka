@@ -15,6 +15,7 @@
  */
 package io.micronaut.configuration.kafka;
 
+import org.apache.kafka.clients.consumer.CommitFailedException;
 import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.Callback;
@@ -33,14 +34,17 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -539,12 +543,7 @@ class RecoveringTransactionalProducerLockTest {
             public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
                 sent.set(producer.get().send(message("first")));
                 onSenderThread(() -> errorNext(new InvalidPidMappingException("expired")));
-                try {
-                    // gives a wrong recovery the time to start
-                    Thread.sleep(200);
-                } catch (InterruptedException e) {
-                    throw new InterruptException(e);
-                }
+                awaitQueuedRecoveries(producer.get());
                 ended.set(true);
             }
         };
@@ -557,11 +556,105 @@ class RecoveringTransactionalProducerLockTest {
         };
         producer.set(startTransaction(expired, replacement));
 
-        producer.get().sendOffsetsToTransaction(Map.of(), new ConsumerGroupMetadata("group"));
+        producer.get().sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group"));
 
         assertNotNull(sent.get().get());
         assertTrue(replacedAfterTheEnd.get());
-        assertEquals(1, replacement.uncommittedRecords().size());
+        producer.get().commitTransaction();
+        assertEquals(1, replacement.history().size());
+        assertEquals(List.of(Map.of("group", offsets(1))), replacement.consumerGroupOffsetsHistory());
+    }
+
+    @Test
+    void offsetsAreAddedAgainWhenALaterSendIsReplayed() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer replacement = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>(offsets(1));
+        producer.sendOffsetsToTransaction(offsets, new ConsumerGroupMetadata("group"));
+        offsets.clear();
+        Future<RecordMetadata> sent = producer.send(message("first"));
+
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+        assertNotNull(sent.get());
+        producer.sendOffsetsToTransaction(offsets(2), new ConsumerGroupMetadata("other"));
+        producer.commitTransaction();
+
+        assertEquals(List.of(Map.of("group", offsets(1), "other", offsets(2))), replacement.consumerGroupOffsetsHistory());
+    }
+
+    @Test
+    void offsetsAreAddedAgainWhenTheCommitExpires() {
+        SenderThreadProducer expired = new SenderThreadProducer(true);
+        expired.commitTransactionException = new InvalidPidMappingException("expired");
+        SenderThreadProducer expiredAgain = new SenderThreadProducer(true);
+        expiredAgain.commitTransactionException = new InvalidPidMappingException("expired");
+        SenderThreadProducer replacement = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, expiredAgain, replacement);
+        producer.send(message("first"));
+        producer.sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group"));
+
+        // the commit recovers once
+        assertThrows(InvalidPidMappingException.class, producer::commitTransaction);
+        assertTrue(expiredAgain.sentOffsets());
+        producer.commitTransaction();
+
+        assertEquals(1, replacement.history().size());
+        assertEquals(List.of(Map.of("group", offsets(1))), replacement.consumerGroupOffsetsHistory());
+    }
+
+    @Test
+    void theCommitFailsIfTheOffsetsCannotBeAddedAgain() {
+        CommitFailedException failure = new CommitFailedException("rebalanced");
+        SenderThreadProducer expired = new SenderThreadProducer(true);
+        expired.commitTransactionException = new InvalidPidMappingException("expired");
+        SenderThreadProducer replacement = new SenderThreadProducer(true);
+        replacement.sendOffsetsToTransactionException = failure;
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        producer.sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group"));
+
+        assertSame(failure, assertThrows(CommitFailedException.class, producer::commitTransaction));
+
+        assertFalse(replacement.transactionCommitted());
+        producer.abortTransaction();
+        assertTrue(replacement.transactionAborted());
+    }
+
+    @Test
+    void aTransactionDoesNotGetTheOffsetsOfThePreviousOne() {
+        SenderThreadProducer expired = new SenderThreadProducer(true);
+        SenderThreadProducer replacement = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        producer.sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group"));
+        producer.commitTransaction();
+        producer.beginTransaction();
+        producer.sendOffsetsToTransaction(offsets(2), new ConsumerGroupMetadata("aborted"));
+        producer.abortTransaction();
+        producer.beginTransaction();
+        producer.send(message("first"));
+        expired.commitTransactionException = new InvalidPidMappingException("expired");
+
+        producer.commitTransaction();
+
+        assertEquals(1, replacement.history().size());
+        assertEquals(List.of(), replacement.consumerGroupOffsetsHistory());
+    }
+
+    private static Map<TopicPartition, OffsetAndMetadata> offsets(long offset) {
+        return Map.of(new TopicPartition("consumed", 0), new OffsetAndMetadata(offset));
+    }
+
+    /**
+     * The recoveries run on a single thread, so those that are already queued have ended when another task runs.
+     */
+    private static void awaitQueuedRecoveries(Producer<String, String> producer) {
+        try {
+            Field field = RecoveringTransactionalProducer.class.getDeclaredField("recoveryExecutor");
+            field.setAccessible(true);
+            ((ExecutorService) field.get(producer)).submit(() -> { }).get();
+        } catch (ReflectiveOperationException | InterruptedException | ExecutionException e) {
+            throw new AssertionError(e);
+        }
     }
 
     @Test
