@@ -414,6 +414,37 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     @Test
+    void commitWaitsForTheSendsOfCallbacks() throws Exception {
+        CountDownLatch committing = new CountDownLatch(1);
+        SenderThreadProducer kafka = new SenderThreadProducer(false) {
+            @Override
+            public void commitTransaction() {
+                // the client waits for the callbacks of all sends
+                flush();
+                super.commitTransaction();
+            }
+        };
+        Producer<String, String> producer = startTransaction(kafka);
+        CompletableFuture<Map<?, ?>> metrics = new CompletableFuture<>();
+        producer.send(message("first"), (metadata, exception) -> {
+            producer.send(message("second"), (otherMetadata, otherException) -> metrics.complete(producer.metrics()));
+            committing.countDown();
+        });
+        CompletableFuture<Void> committed = CompletableFuture.runAsync(producer::commitTransaction);
+
+        kafka.onSenderThread(kafka::completeNext);
+        committing.await();
+        // enough for the commit to continue
+        Thread.sleep(200);
+        assertFalse(committed.isDone());
+        kafka.onSenderThread(kafka::completeNext);
+
+        committed.get();
+        assertNotNull(metrics.get());
+        assertEquals(2, kafka.history().size());
+    }
+
+    @Test
     void aSendCannotBeCancelled() throws Exception {
         SenderThreadProducer expired = new SenderThreadProducer(false);
         SenderThreadProducer replacement = new SenderThreadProducer(true);

@@ -115,16 +115,30 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
 
     @Override
     public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
-        awaitPendingSends();
+        runAfterPendingSends(current -> current.sendOffsetsToTransaction(offsets, groupMetadata), false);
+    }
+
+    @Override
+    public void commitTransaction() {
+        runAfterPendingSends(Producer::commitTransaction, true);
+    }
+
+    private void runAfterPendingSends(ProducerOperation<K, V> operation, boolean completesTransaction) {
         List<Runnable> notifications = new ArrayList<>();
         try {
-            synchronized (this) {
-                checkNotAborting();
-                try {
-                    currentProducer().sendOffsetsToTransaction(offsets, groupMetadata);
-                } catch (RuntimeException e) {
-                    if (!recoverAndRetry(e, current -> current.sendOffsetsToTransaction(offsets, groupMetadata), notifications)) {
-                        throw e;
+            boolean done = false;
+            while (!done) {
+                awaitPendingSends();
+                synchronized (this) {
+                    checkNotAborting();
+                    // The callbacks may have sent other records. The client waits for those while this thread holds the
+                    // monitor, and their callbacks may need it, so wait for them first
+                    if (pendingSends.stream().allMatch(this::hasEnded)) {
+                        runWithRecovery(operation, notifications);
+                        if (completesTransaction) {
+                            completeTransaction();
+                        }
+                        done = true;
                     }
                 }
             }
@@ -133,26 +147,15 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         }
     }
 
-    @Override
-    public void commitTransaction() {
-        awaitPendingSends();
-        List<Runnable> notifications = new ArrayList<>();
+    private void runWithRecovery(ProducerOperation<K, V> operation, List<Runnable> notifications) {
         try {
-            synchronized (this) {
-                checkNotAborting();
-                try {
-                    currentProducer().commitTransaction();
-                    completeTransaction();
-                } catch (RuntimeException e) {
-                    if (recoverAndRetry(e, Producer::commitTransaction, notifications)) {
-                        completeTransaction();
-                    } else {
-                        throw e;
-                    }
-                }
+            operation.run(currentProducer());
+        } catch (RuntimeException e) {
+            if (!isTransactionalIdExpired(e)) {
+                throw e;
             }
-        } finally {
-            notifications.forEach(Runnable::run);
+            replayTransaction(notifications);
+            operation.run(currentProducer());
         }
     }
 
@@ -350,15 +353,6 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         return () -> notifyCallback(pendingSend, metadata, exception);
     }
 
-    private boolean recoverAndRetry(RuntimeException exception, ProducerOperation<K, V> retry, List<Runnable> notifications) {
-        if (!isTransactionalIdExpired(exception)) {
-            return false;
-        }
-        replayTransaction(notifications);
-        retry.run(currentProducer());
-        return true;
-    }
-
     private void recoverAndReplay(long callbackGeneration) {
         List<Runnable> notifications = new ArrayList<>();
         Producer<K, V> replacement = null;
@@ -512,6 +506,13 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             }
             send.notified().countDown();
         }
+    }
+
+    /**
+     * @return Whether the send has a result, and its callback has ended unless this thread is in a callback itself
+     */
+    private boolean hasEnded(PendingSend<K, V> send) {
+        return inCallback.get() == null ? send.notified().getCount() == 0 : send.future().isDone();
     }
 
     private void awaitPendingSends() {
