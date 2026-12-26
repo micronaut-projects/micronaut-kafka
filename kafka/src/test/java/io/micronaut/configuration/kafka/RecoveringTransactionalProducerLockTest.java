@@ -16,6 +16,7 @@
 package io.micronaut.configuration.kafka;
 
 import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
+import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -281,6 +282,49 @@ class RecoveringTransactionalProducerLockTest {
 
         assertSame(kafka.sendException, callback.join());
         assertTrue(sent.isDone());
+    }
+
+    @Test
+    void aCallbackCanFlushAnEarlierSendWhoseCallbackUsesTheProducer() throws Exception {
+        SenderThreadProducer kafka = new SenderThreadProducer(false);
+        Producer<String, String> producer = startTransaction(kafka);
+        CompletableFuture<Future<RecordMetadata>> fromCallback = new CompletableFuture<>();
+        CompletableFuture<Void> flushed = new CompletableFuture<>();
+        producer.send(message("first"), (metadata, exception) -> fromCallback.complete(producer.send(message("third"))));
+        kafka.sendException = new KafkaException("send failed");
+
+        producer.send(message("second"), (metadata, exception) -> {
+            kafka.sendException = null;
+            producer.flush();
+            flushed.complete(null);
+        });
+
+        assertTrue(flushed.isDone());
+        assertNotNull(fromCallback.get().get());
+    }
+
+    @Test
+    void aCallbackCanSendWhileTheTransactionIsReplayed() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public synchronized Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback) {
+                if (record.value().equals("first")) {
+                    throw new KafkaException("send failed");
+                }
+                return super.send(record, callback);
+            }
+        };
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        CompletableFuture<Future<RecordMetadata>> fromCallback = new CompletableFuture<>();
+        producer.send(message("first"), (metadata, exception) -> fromCallback.complete(producer.send(message("third"))));
+        Future<RecordMetadata> second = producer.send(message("second"));
+
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+
+        assertNotNull(second.get());
+        assertNotNull(fromCallback.get().get());
+        assertEquals(List.of("second", "third"), replacement.uncommittedRecords().stream().map(ProducerRecord::value).toList());
     }
 
     @Test

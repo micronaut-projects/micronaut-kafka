@@ -108,33 +108,43 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     @Override
     public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
         awaitPendingSends();
-        synchronized (this) {
-            checkNotAborting();
-            try {
-                currentProducer().sendOffsetsToTransaction(offsets, groupMetadata);
-            } catch (RuntimeException e) {
-                if (!recoverAndRetry(e, current -> current.sendOffsetsToTransaction(offsets, groupMetadata))) {
-                    throw e;
+        List<Runnable> notifications = new ArrayList<>();
+        try {
+            synchronized (this) {
+                checkNotAborting();
+                try {
+                    currentProducer().sendOffsetsToTransaction(offsets, groupMetadata);
+                } catch (RuntimeException e) {
+                    if (!recoverAndRetry(e, current -> current.sendOffsetsToTransaction(offsets, groupMetadata), notifications)) {
+                        throw e;
+                    }
                 }
             }
+        } finally {
+            notifications.forEach(Runnable::run);
         }
     }
 
     @Override
     public void commitTransaction() {
         awaitPendingSends();
-        synchronized (this) {
-            checkNotAborting();
-            try {
-                currentProducer().commitTransaction();
-                completeTransaction();
-            } catch (RuntimeException e) {
-                if (recoverAndRetry(e, Producer::commitTransaction)) {
+        List<Runnable> notifications = new ArrayList<>();
+        try {
+            synchronized (this) {
+                checkNotAborting();
+                try {
+                    currentProducer().commitTransaction();
                     completeTransaction();
-                } else {
-                    throw e;
+                } catch (RuntimeException e) {
+                    if (recoverAndRetry(e, Producer::commitTransaction, notifications)) {
+                        completeTransaction();
+                    } else {
+                        throw e;
+                    }
                 }
             }
+        } finally {
+            notifications.forEach(Runnable::run);
         }
     }
 
@@ -173,20 +183,25 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     }
 
     @Override
-    public synchronized Future<RecordMetadata> send(ProducerRecord<K, V> record) {
+    public Future<RecordMetadata> send(ProducerRecord<K, V> record) {
         return send(record, null);
     }
 
     @Override
-    public synchronized Future<RecordMetadata> send(ProducerRecord<K, V> record, @Nullable Callback callback) {
-        // First, so that a send that is rejected because this producer is closed is not registered
-        Producer<K, V> current = currentProducer();
-        if (!inTransaction) {
-            return current.send(record, callback);
+    public Future<RecordMetadata> send(ProducerRecord<K, V> record, @Nullable Callback callback) {
+        PendingSend<K, V> pendingSend;
+        List<Runnable> notifications = new ArrayList<>();
+        synchronized (this) {
+            // First, so that a send that is rejected because this producer is closed is not registered
+            Producer<K, V> current = currentProducer();
+            if (!inTransaction) {
+                return current.send(record, callback);
+            }
+            pendingSend = new PendingSend<>(record, callback);
+            pendingSends.add(pendingSend);
+            dispatchSend(generation, pendingSend, notifications);
         }
-        PendingSend<K, V> pendingSend = new PendingSend<>(record, callback);
-        pendingSends.add(pendingSend);
-        dispatchSend(generation, pendingSend);
+        notifications.forEach(Runnable::run);
         return pendingSend.future();
     }
 
@@ -271,43 +286,68 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         return producer;
     }
 
-    private void dispatchSend(long currentGeneration, PendingSend<K, V> pendingSend) {
+    /**
+     * Sends the record. The caller holds the monitor, and the client invokes the callback on this thread if the send
+     * fails immediately. That callback must not run with the monitor, so it is added to the notifications, which the
+     * caller runs once it has released the monitor.
+     */
+    private void dispatchSend(long currentGeneration, PendingSend<K, V> pendingSend, List<Runnable> notifications) {
         Producer<K, V> current = currentProducer();
+        AtomicReference<@Nullable Thread> dispatcher = new AtomicReference<>(Thread.currentThread());
         try {
-            current.send(pendingSend.record(), (metadata, exception) -> handleSendResult(currentGeneration, pendingSend, metadata, exception));
+            current.send(pendingSend.record(), (metadata, exception) -> {
+                Runnable notification = handleSendResult(currentGeneration, pendingSend, metadata, exception);
+                if (notification == null) {
+                    return;
+                }
+                if (dispatcher.get() == Thread.currentThread()) {
+                    notifications.add(notification);
+                } else {
+                    notification.run();
+                }
+            });
         } catch (RuntimeException e) {
-            handleSendResult(currentGeneration, pendingSend, null, e);
+            Runnable notification = handleSendResult(currentGeneration, pendingSend, null, e);
+            if (notification != null) {
+                notifications.add(notification);
+            }
+        } finally {
+            dispatcher.set(null);
         }
     }
 
-    private void handleSendResult(long callbackGeneration, PendingSend<K, V> pendingSend, @Nullable RecordMetadata metadata, @Nullable Exception exception) {
+    /**
+     * @return The notification of the callback, or null if there is nothing to notify it of
+     */
+    private @Nullable Runnable handleSendResult(long callbackGeneration, PendingSend<K, V> pendingSend, @Nullable RecordMetadata metadata, @Nullable Exception exception) {
         synchronized (stateLock) {
             if (callbackGeneration != generation || !inTransaction) {
-                return;
+                return null;
             }
             if (!closed && !aborting && exception != null && isTransactionalIdExpired(exception)) {
                 recoveryExecutor().execute(() -> recoverAndReplay(callbackGeneration));
-                return;
+                return null;
             }
             // Here, so that a recovery can't start in between and send it again
             if (!pendingSend.claim()) {
-                return;
+                return null;
             }
         }
         pendingSend.complete(metadata, exception);
-        pendingSend.notifyCallback(metadata, exception);
+        return () -> pendingSend.notifyCallback(metadata, exception);
     }
 
-    private boolean recoverAndRetry(RuntimeException exception, ProducerOperation<K, V> retry) {
+    private boolean recoverAndRetry(RuntimeException exception, ProducerOperation<K, V> retry, List<Runnable> notifications) {
         if (!isTransactionalIdExpired(exception)) {
             return false;
         }
-        replayTransaction();
+        replayTransaction(notifications);
         retry.run(currentProducer());
         return true;
     }
 
     private void recoverAndReplay(long callbackGeneration) {
+        List<Runnable> notifications = new ArrayList<>();
         List<PendingSend<K, V>> failedSends = List.of();
         RuntimeException failure = null;
         Producer<K, V> replacement = null;
@@ -316,7 +356,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                 return;
             }
             try {
-                replayTransaction();
+                replayTransaction(notifications);
                 replacement = producer;
             } catch (RuntimeException e) {
                 LOG.warn("Failed to recover transactional producer [{}] after transactional id expiration: {}", transactionalId, e.getMessage(), e);
@@ -324,6 +364,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                 failedSends = failTransaction(e);
             }
         }
+        notifications.forEach(Runnable::run);
         if (failure != null) {
             completeFailedSends(failedSends, failure);
         }
@@ -354,7 +395,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         return recoveryExecutor;
     }
 
-    private void replayTransaction() {
+    private void replayTransaction(List<Runnable> notifications) {
         LOG.debug("Recreating transactional producer for transactional.id [{}] after Kafka expired the producer id", transactionalId);
         // First, so that the sends that fail because the previous producer is closed are ignored, and not completed
         synchronized (stateLock) {
@@ -363,7 +404,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         Producer<K, V> current = replaceProducer();
         current.beginTransaction();
         for (PendingSend<K, V> pendingSend : pendingSends) {
-            dispatchSend(generation, pendingSend);
+            dispatchSend(generation, pendingSend, notifications);
         }
         synchronized (stateLock) {
             inTransaction = true;
@@ -427,12 +468,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             failedSend.complete(null, exception);
         }
         for (PendingSend<K, V> failedSend : failedSends) {
-            try {
-                failedSend.notifyCallback(null, exception);
-            } catch (RuntimeException e) {
-                // As the Kafka client does, so that the other callbacks are invoked
-                LOG.error("Error executing the callback of a transactional send: {}", e.getMessage(), e);
-            }
+            failedSend.notifyCallback(null, exception);
         }
     }
 
@@ -533,6 +569,9 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                 if (callback != null) {
                     callback.onCompletion(metadata, exception);
                 }
+            } catch (RuntimeException e) {
+                // As the Kafka client does, so that the other callbacks are invoked
+                LOG.error("Error executing the callback of a transactional send: {}", e.getMessage(), e);
             } finally {
                 notifier.set(null);
                 notified.countDown();
