@@ -35,4 +35,4 @@ snippet::io.micronaut.kafka.docs.consumer.sendto.WordCounter[tags=transactional,
 <3> Enable offset strategy to commit the offsets to the transaction
 <4> Consumer read messages isolation
 
-Listeners with different transactional ids use separate producers. If you use Micrometer, also give them different values of `producerClientId`: the metrics of producers are told apart by their client id, so producers that share it replace each other's metrics.
+Listeners with different transactional ids use separate producers, unless the configuration of the producer sets `transactional.id`, which takes precedence over `producerTransactionalId`. If you use Micrometer, also give them different values of `producerClientId`: the metrics of producers are told apart by their client id, so producers that share it replace each other's metrics.
