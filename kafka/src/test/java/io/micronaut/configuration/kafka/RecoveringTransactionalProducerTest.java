@@ -46,6 +46,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -348,7 +349,7 @@ class RecoveringTransactionalProducerTest {
     }
 
     @Test
-    void aCallbackCanAbortTheReplayedTransaction() {
+    void aCallbackCanAbortTheReplayedTransaction() throws Exception {
         StubProducer first = new StubProducer().enqueueSend(SendBehavior.callbackFailure(new InvalidPidMappingException("expired")));
         StubProducer second = new StubProducer().enqueueSend(SendBehavior.throwing(new KafkaException("send failed")));
         RecoveringTransactionalProducer<String, String> recoveringProducer =
@@ -362,7 +363,7 @@ class RecoveringTransactionalProducerTest {
             aborted.complete(null);
         });
 
-        aborted.join();
+        aborted.get(10, TimeUnit.SECONDS);
         assertEquals(1, second.abortTransactionCount);
     }
 
