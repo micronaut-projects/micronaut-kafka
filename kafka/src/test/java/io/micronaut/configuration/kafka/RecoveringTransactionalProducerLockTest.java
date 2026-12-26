@@ -304,6 +304,39 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     @Test
+    void aCallbackThatFlushesWaitsForTheOtherSendsThatAreReplayed() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false) {
+            @Override
+            public void flush() {
+                onSenderThread(() -> errorNext(new InvalidPidMappingException("expired")));
+            }
+        };
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public void initTransactions() {
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new InterruptException(e);
+                }
+                super.initTransactions();
+            }
+        };
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        Future<RecordMetadata> first = producer.send(message("first"));
+        AtomicBoolean firstIsDone = new AtomicBoolean();
+        expired.sendException = new KafkaException("send failed");
+
+        producer.send(message("second"), (metadata, exception) -> {
+            producer.flush();
+            firstIsDone.set(first.isDone());
+        });
+
+        assertTrue(firstIsDone.get());
+        assertNotNull(first.get());
+    }
+
+    @Test
     void aCallbackCanSendWhileTheTransactionIsReplayed() throws Exception {
         SenderThreadProducer expired = new SenderThreadProducer(false);
         SenderThreadProducer replacement = new SenderThreadProducer(true) {

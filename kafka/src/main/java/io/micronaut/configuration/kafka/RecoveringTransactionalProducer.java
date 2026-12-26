@@ -73,6 +73,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private final Object stateLock = new Object();
     private final List<PendingSend<K, V>> pendingSends = new ArrayList<>();
     private @Nullable ExecutorService recoveryExecutor;
+    private volatile @Nullable Thread recoveryThread;
     private @Nullable Producer<K, V> producer;
     private boolean closed;
     private boolean aborting;
@@ -216,15 +217,24 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         // Waits for all callbacks without a time limit, and they may use this producer, so don't hold the monitor
         current.flush();
         // If the transactional id expired, the sends complete once they are sent again
-        if (sends.stream().anyMatch(PendingSend::isNotifiedByCurrentThread)) {
-            // Called by a callback, which can't wait for its own end
+        if (Thread.currentThread() == recoveryThread) {
+            // Called by a callback on the thread that would have to send them again
             return;
         }
+        // A callback can't wait for its own end, or for callbacks that this thread runs after it, but only for the results
+        boolean inCallback = sends.stream().anyMatch(PendingSend::isNotifiedByCurrentThread);
         for (PendingSend<K, V> send : sends) {
             try {
-                send.notified().await();
+                if (inCallback) {
+                    send.future().get();
+                } else {
+                    send.notified().await();
+                }
             } catch (InterruptedException e) {
                 throw new InterruptException(e);
+            } catch (ExecutionException e) {
+                // The send has a result, which its future and callback report
+                LOG.trace("Flushed a failed transactional send: {}", e.getMessage(), e);
             }
         }
     }
@@ -389,6 +399,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             recoveryExecutor = Executors.newSingleThreadExecutor(r -> {
                 var t = new Thread(r, "kafka-transactional-recovery");
                 t.setDaemon(true);
+                recoveryThread = t;
                 return t;
             });
         }
