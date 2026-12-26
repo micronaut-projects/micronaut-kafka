@@ -41,6 +41,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -498,6 +499,64 @@ class RecoveringTransactionalProducerLockTest {
         expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
 
         assertNotNull(fromCallback.get());
+    }
+
+    @Test
+    void commitDoesNotApplyToAnotherTransaction() {
+        SenderThreadProducer kafka = new SenderThreadProducer(false);
+        Producer<String, String> producer = startTransaction(kafka);
+        CountDownLatch committing = new CountDownLatch(1);
+        producer.send(message("first"), (metadata, exception) -> {
+            try {
+                committing.await();
+                // enough for the commit to wait for this callback
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                throw new InterruptException(e);
+            }
+            producer.abortTransaction();
+            producer.beginTransaction();
+        });
+        CompletableFuture<Void> committed = CompletableFuture.runAsync(() -> {
+            committing.countDown();
+            producer.commitTransaction();
+        });
+
+        kafka.onSenderThread(kafka::completeNext);
+
+        ExecutionException failure = assertThrows(ExecutionException.class, committed::get);
+        assertInstanceOf(IllegalStateException.class, failure.getCause());
+        assertTrue(kafka.transactionInFlight());
+        assertFalse(kafka.transactionCommitted());
+    }
+
+    @Test
+    void abortCompletesTheSendsThatACallbackWaitsFor() {
+        completesTheSendsThatACallbackWaitsFor(Producer::abortTransaction, TransactionAbortedException.class);
+    }
+
+    @Test
+    void closeCompletesTheSendsThatACallbackWaitsFor() {
+        completesTheSendsThatACallbackWaitsFor(Producer::close, KafkaException.class);
+    }
+
+    private static void completesTheSendsThatACallbackWaitsFor(Consumer<Producer<String, String>> operation, Class<? extends Exception> expected) {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        Producer<String, String> producer = startTransaction(expired);
+        AtomicInteger callbacks = new AtomicInteger();
+        CompletableFuture<Throwable> fromCallback = new CompletableFuture<>();
+        Future<RecordMetadata> first = producer.send(message("first"), (metadata, exception) -> callbacks.incrementAndGet());
+        producer.send(message("second"), (metadata, exception) ->
+            fromCallback.complete(assertThrows(ExecutionException.class, first::get).getCause()));
+
+        // The recovery needs the monitor
+        synchronized (producer) {
+            expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+            operation.accept(producer);
+        }
+
+        assertInstanceOf(expected, fromCallback.join());
+        assertEquals(1, callbacks.get());
     }
 
     @Test
