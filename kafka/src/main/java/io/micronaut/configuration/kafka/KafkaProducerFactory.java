@@ -53,8 +53,6 @@ import org.apache.kafka.common.serialization.Serializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.function.Supplier;
-
 /**
  * A registry class for Kafka {@link org.apache.kafka.clients.producer.Producer} instances.
  *
@@ -66,6 +64,8 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
     private static final Logger LOG = LoggerFactory.getLogger(KafkaProducerFactory.class);
     private static final String TRANSACTIONAL_ID = "transactionalId";
     private final Map<ClientKey, Producer> clients = new ConcurrentHashMap<>();
+    // The transactional producers by requested id. The configuration may give them another id, which is the key above
+    private final Map<ClientKey, Producer> requestedClients = new ConcurrentHashMap<>();
     private final BeanContext beanContext;
     private final SerdeRegistry serdeRegistry;
     private final ProducerFactory producerFactory;
@@ -164,30 +164,59 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
 
     @SuppressWarnings("unchecked")
     private <T> T getKafkaProducer(@Nullable String id, @Nullable String transactionalId, Argument<?> keyType, Argument<?> valueType, boolean transactional, @Nullable Map<String, String> props) {
-        ClientKey key = new ClientKey(
-                clientKeyId(id),
-                keyType.getType(),
-                valueType.getType(),
-                transactional);
+        if (!transactional) {
+            return (T) clients.computeIfAbsent(clientKey(id, null, keyType, valueType, false), key ->
+                createConfiguredProducer(findProducerConfig(id), id, null, keyType, valueType, props));
+        }
+        final boolean idFromProperties = props != null && props.containsKey(ProducerConfig.TRANSACTIONAL_ID_CONFIG);
+        final String requestedId = trim(idFromProperties ? props.get(ProducerConfig.TRANSACTIONAL_ID_CONFIG) : transactionalId);
+        final ClientKey requestedKey = clientKey(id, requestedId, keyType, valueType, true);
+        // Without creating configuration beans, because listeners look up their producer for each message
+        Producer<?, ?> producer = idFromProperties ? clients.get(requestedKey) : requestedClients.get(requestedKey);
+        if (producer != null) {
+            return (T) producer;
+        }
 
-        return (T) clients.computeIfAbsent(key, clientKey -> {
-            final Optional<String> clientId = Optional.ofNullable(id).filter(StringUtils::isNotEmpty);
-            AbstractKafkaProducerConfiguration config = clientId.flatMap(this::findConfigBean)
-                .or(() -> clientId.flatMap(this::findHyphenatedConfigBean))
-                .orElseGet(this::getDefaultConfigBean);
-            Supplier<Producer<?, ?>> producerSupplier = () -> createConfiguredProducer(config, clientId.orElse(null), transactionalId, keyType, valueType, props);
-
-            if (transactional) {
-                Producer<?, ?> recovering = new RecoveringTransactionalProducer<>(
-                    producerSupplier::get,
-                    transactionalId
-                );
-                recovering.initTransactions();
-                return recovering;
-            }
-
-            return producerSupplier.get();
+        final AbstractKafkaProducerConfiguration config = findProducerConfig(id);
+        final Object configuredId = idFromProperties ? null : config.getConfig().get(ProducerConfig.TRANSACTIONAL_ID_CONFIG);
+        final String effectiveId = configuredId == null ? requestedId : trim(configuredId.toString());
+        final ClientKey effectiveKey = clientKey(id, effectiveId, keyType, valueType, true);
+        producer = clients.computeIfAbsent(effectiveKey, key -> {
+            Producer<?, ?> recovering = new RecoveringTransactionalProducer<>(
+                () -> createConfiguredProducer(config, id, effectiveId, keyType, valueType, props),
+                effectiveId
+            );
+            recovering.initTransactions();
+            return recovering;
         });
+        if (!idFromProperties) {
+            synchronized (clients) {
+                // Unless it was closed in the meantime
+                if (clients.get(effectiveKey) == producer) {
+                    requestedClients.put(requestedKey, producer);
+                }
+            }
+        }
+        return (T) producer;
+    }
+
+    private static ClientKey clientKey(@Nullable String id, @Nullable String transactionalId, Argument<?> keyType, Argument<?> valueType, boolean transactional) {
+        return new ClientKey(clientKeyId(id), keyType.getType(), valueType.getType(), transactional, transactionalId);
+    }
+
+    /**
+     * Kafka trims the transactional id, so ids that differ only in that are the same.
+     */
+    private static @Nullable String trim(@Nullable String transactionalId) {
+        return transactionalId == null ? null : transactionalId.trim();
+    }
+
+    @SuppressWarnings("rawtypes")
+    private AbstractKafkaProducerConfiguration findProducerConfig(@Nullable String id) {
+        final Optional<String> clientId = Optional.ofNullable(id).filter(StringUtils::isNotEmpty);
+        return clientId.flatMap(this::findConfigBean)
+            .or(() -> clientId.flatMap(this::findHyphenatedConfigBean))
+            .orElseGet(this::getDefaultConfigBean);
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -201,7 +230,8 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
         Properties properties = producerConfiguration.getConfig();
 
         if (StringUtils.isNotEmpty(transactionalId)) {
-            properties.putIfAbsent(ProducerConfig.TRANSACTIONAL_ID_CONFIG, transactionalId);
+            // The id of the cache key: two producers must not have the same id
+            properties.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, transactionalId);
             properties.putIfAbsent(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         }
 
@@ -259,6 +289,7 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
             }
         }
         clients.clear();
+        requestedClients.clear();
     }
 
     @Override
@@ -273,12 +304,13 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
 
     @Override
     public void close(Producer<?, ?> producer) {
-        for (Map.Entry<ClientKey, Producer> e : clients.entrySet()) {
-            if (e.getValue() == producer) {
-                clients.remove(e.getKey());
-                producer.close();
-                break;
-            }
+        boolean removed;
+        synchronized (clients) {
+            removed = clients.values().removeIf(cached -> cached == producer);
+            requestedClients.values().removeIf(cached -> cached == producer);
+        }
+        if (removed) {
+            producer.close();
         }
     }
 
@@ -315,12 +347,14 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
         private final Class<?> keyType;
         private final Class<?> valueType;
         private final boolean transactional;
+        private final @Nullable String transactionalId;
 
-        ClientKey(String id, Class<?> keyType, Class<?> valueType, boolean transactional) {
+        ClientKey(String id, Class<?> keyType, Class<?> valueType, boolean transactional, @Nullable String transactionalId) {
             this.id = id;
             this.keyType = keyType;
             this.valueType = valueType;
             this.transactional = transactional;
+            this.transactionalId = transactionalId;
         }
 
         @Override
@@ -335,12 +369,13 @@ public class KafkaProducerFactory implements ProducerRegistry, TransactionalProd
             return Objects.equals(id, clientKey.id) &&
                     Objects.equals(keyType, clientKey.keyType) &&
                     Objects.equals(valueType, clientKey.valueType) &&
-                    Objects.equals(transactional, clientKey.transactional);
+                    Objects.equals(transactional, clientKey.transactional) &&
+                    Objects.equals(transactionalId, clientKey.transactionalId);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, keyType, valueType, transactional);
+            return Objects.hash(id, keyType, valueType, transactional, transactionalId);
         }
     }
 
