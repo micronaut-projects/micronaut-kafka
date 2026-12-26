@@ -16,12 +16,14 @@
 package io.micronaut.configuration.kafka;
 
 import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.InvalidPidMappingException;
 import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.common.errors.TransactionAbortedException;
@@ -446,23 +448,183 @@ class RecoveringTransactionalProducerLockTest {
     }
 
     @Test
+    void aCallbackCanCommitATransactionWhoseCallbackUsesTheProducer() {
+        aCallbackCanUseANewTransactionWhoseCallbackUsesTheProducer(Producer::commitTransaction);
+    }
+
+    @Test
+    void aCallbackCanSendOffsetsToATransactionWhoseCallbackUsesTheProducer() {
+        aCallbackCanUseANewTransactionWhoseCallbackUsesTheProducer(producer ->
+            producer.sendOffsetsToTransaction(Map.of(), new ConsumerGroupMetadata("group")));
+    }
+
+    private static void aCallbackCanUseANewTransactionWhoseCallbackUsesTheProducer(Consumer<Producer<String, String>> operation) {
+        CountDownLatch clientCalled = new CountDownLatch(1);
+        CompletableFuture<Void> senderEnded = new CompletableFuture<>();
+        SenderThreadProducer kafka = new RejectingProducer() {
+            @Override
+            public void commitTransaction() {
+                awaitSender();
+                super.commitTransaction();
+            }
+
+            @Override
+            public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
+                awaitSender();
+                super.sendOffsetsToTransaction(offsets, groupMetadata);
+            }
+
+            private void awaitSender() {
+                clientCalled.countDown();
+                senderEnded.join();
+            }
+        };
+        Producer<String, String> producer = startTransaction(kafka);
+        CompletableFuture<Map<?, ?>> metrics = new CompletableFuture<>();
+        CompletableFuture<Void> ended = new CompletableFuture<>();
+
+        producer.send(message("rejected"), (metadata, exception) -> {
+            producer.abortTransaction();
+            producer.beginTransaction();
+            producer.send(message("second"), (otherMetadata, otherException) -> {
+                await(clientCalled);
+                metrics.complete(producer.metrics());
+            });
+            CompletableFuture.runAsync(() -> {
+                kafka.onSenderThread(kafka::completeNext);
+                senderEnded.complete(null);
+            });
+            operation.accept(producer);
+            ended.complete(null);
+        });
+
+        assertTrue(ended.isDone());
+        assertTrue(metrics.isDone());
+    }
+
+    @Test
+    void aTransactionCannotBeUsedBeforeTheCommitHasEnded() {
+        AtomicReference<Producer<String, String>> producer = new AtomicReference<>();
+        AtomicBoolean rejected = new AtomicBoolean();
+        SenderThreadProducer kafka = new SenderThreadProducer(true) {
+            @Override
+            public void commitTransaction() {
+                assertThrows(IllegalStateException.class, () -> producer.get().abortTransaction());
+                assertThrows(IllegalStateException.class, () -> producer.get().commitTransaction());
+                assertThrows(IllegalStateException.class, () -> producer.get().sendOffsetsToTransaction(Map.of(), new ConsumerGroupMetadata("group")));
+                assertThrows(IllegalStateException.class, () -> producer.get().beginTransaction());
+                rejected.set(true);
+                super.commitTransaction();
+            }
+        };
+        producer.set(startTransaction(kafka));
+
+        producer.get().commitTransaction();
+
+        assertTrue(rejected.get());
+        assertTrue(kafka.transactionCommitted());
+        producer.get().beginTransaction();
+        assertTrue(kafka.transactionInFlight());
+    }
+
+    @Test
+    void aRecoveryWaitsUntilTheOffsetsAreSent() throws Exception {
+        AtomicReference<Producer<String, String>> producer = new AtomicReference<>();
+        AtomicReference<Future<RecordMetadata>> sent = new AtomicReference<>();
+        AtomicBoolean ended = new AtomicBoolean();
+        AtomicBoolean replacedAfterTheEnd = new AtomicBoolean();
+        SenderThreadProducer expired = new SenderThreadProducer(false) {
+            @Override
+            public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
+                sent.set(producer.get().send(message("first")));
+                onSenderThread(() -> errorNext(new InvalidPidMappingException("expired")));
+                try {
+                    // gives a wrong recovery the time to start
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    throw new InterruptException(e);
+                }
+                ended.set(true);
+            }
+        };
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public void initTransactions() {
+                replacedAfterTheEnd.set(ended.get());
+                super.initTransactions();
+            }
+        };
+        producer.set(startTransaction(expired, replacement));
+
+        producer.get().sendOffsetsToTransaction(Map.of(), new ConsumerGroupMetadata("group"));
+
+        assertNotNull(sent.get().get());
+        assertTrue(replacedAfterTheEnd.get());
+        assertEquals(1, replacement.uncommittedRecords().size());
+    }
+
+    @Test
+    void closeEndsACommitWithoutReplacingTheProducer() throws Exception {
+        CountDownLatch committing = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        KafkaException failure = new KafkaException("closed", new InvalidPidMappingException("expired"));
+        SenderThreadProducer kafka = new SenderThreadProducer(true) {
+            @Override
+            public void commitTransaction() {
+                committing.countDown();
+                await(closed);
+                throw failure;
+            }
+
+            @Override
+            public void close(Duration timeout) {
+                super.close(timeout);
+                closed.countDown();
+            }
+        };
+        Producer<String, String> producer = startTransaction(kafka);
+        CompletableFuture<Void> committed = CompletableFuture.runAsync(producer::commitTransaction);
+        committing.await();
+
+        producer.close();
+
+        assertSame(failure, assertThrows(ExecutionException.class, committed::get).getCause());
+    }
+
+    /**
+     * Commits on another thread, and returns once the commit waits. Called by the callback of the only send: its future
+     * is done, so the commit can only wait for the callback.
+     */
+    private static void startCommitAndAwaitWaiting(Producer<String, String> producer, CompletableFuture<Void> committed) {
+        Thread thread = new Thread(() -> {
+            try {
+                producer.commitTransaction();
+                committed.complete(null);
+            } catch (Throwable e) {
+                committed.completeExceptionally(e);
+            }
+        }, "commit");
+        thread.setDaemon(true);
+        thread.start();
+        Awaitility.await().until(() -> thread.getState() == Thread.State.WAITING);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            throw new InterruptException(e);
+        }
+    }
+
+    @Test
     void commitReportsTheFailedSendsOfCallbacks() throws Exception {
         SenderThreadProducer kafka = new RejectingProducer();
         Producer<String, String> producer = startTransaction(kafka);
-        CountDownLatch committing = new CountDownLatch(1);
+        CompletableFuture<Void> committed = new CompletableFuture<>();
         producer.send(message("first"), (metadata, exception) -> {
-            try {
-                committing.await();
-                // enough for the commit to wait for this callback
-                Thread.sleep(200);
-            } catch (InterruptedException e) {
-                throw new InterruptException(e);
-            }
+            startCommitAndAwaitWaiting(producer, committed);
             producer.send(message("rejected"));
-        });
-        CompletableFuture<Void> committed = CompletableFuture.runAsync(() -> {
-            committing.countDown();
-            producer.commitTransaction();
         });
 
         kafka.onSenderThread(kafka::completeNext);
@@ -505,21 +667,11 @@ class RecoveringTransactionalProducerLockTest {
     void commitDoesNotApplyToAnotherTransaction() {
         SenderThreadProducer kafka = new SenderThreadProducer(false);
         Producer<String, String> producer = startTransaction(kafka);
-        CountDownLatch committing = new CountDownLatch(1);
+        CompletableFuture<Void> committed = new CompletableFuture<>();
         producer.send(message("first"), (metadata, exception) -> {
-            try {
-                committing.await();
-                // enough for the commit to wait for this callback
-                Thread.sleep(200);
-            } catch (InterruptedException e) {
-                throw new InterruptException(e);
-            }
+            startCommitAndAwaitWaiting(producer, committed);
             producer.abortTransaction();
             producer.beginTransaction();
-        });
-        CompletableFuture<Void> committed = CompletableFuture.runAsync(() -> {
-            committing.countDown();
-            producer.commitTransaction();
         });
 
         kafka.onSenderThread(kafka::completeNext);

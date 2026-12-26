@@ -65,8 +65,8 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     /**
      * Guards the state that the callbacks of the sends need: {@link #closed}, {@link #aborting},
      * {@link #inTransaction}, {@link #generation} and {@link #recoveryExecutor}. The callbacks run on the sender thread of the Kafka client,
-     * and the client waits for that thread in methods such as commitTransaction(), which this class calls while it
-     * holds its monitor. So the callbacks take only this lock. It is never held while calling the client or
+     * and the client may wait for that thread, for example in send() when its buffer is full, which this class calls
+     * while it holds its monitor. So the callbacks take only this lock. It is never held while calling the client or
      * completing a send, and the monitor is never acquired while holding it. Writers of these fields hold both, so
      * either is enough to read them.
      */
@@ -90,6 +90,10 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
      * Guarded by the monitor. Unlike the generation, it doesn't change when the transaction is replayed.
      */
     private long transactionNumber;
+    /**
+     * Guarded by the monitor. Whether the client commits the transaction or adds offsets to it.
+     */
+    private boolean busy;
 
     public RecoveringTransactionalProducer(Supplier<Producer<K, V>> producerSupplier, @Nullable String transactionalId) {
         this.producerSupplier = producerSupplier;
@@ -103,7 +107,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
 
     @Override
     public synchronized void beginTransaction() {
-        checkNotAborting();
+        checkNotBusy();
         try {
             currentProducer().beginTransaction();
             startTransaction();
@@ -127,27 +131,25 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         runAfterPendingSends(Producer::commitTransaction, true);
     }
 
+    /**
+     * Calls the client without the monitor, because it waits for the callbacks of the sends, and they may use this
+     * producer. Until it returns, the transaction is busy: it can't be ended by another method or replayed.
+     */
     private void runAfterPendingSends(ProducerOperation<K, V> operation, boolean completesTransaction) {
         List<Runnable> notifications = new ArrayList<>();
         try {
-            long expectedTransaction;
-            synchronized (this) {
-                expectedTransaction = transactionNumber;
-            }
-            boolean done = false;
-            while (!done) {
-                List<PendingSend<K, V>> awaitedSends = awaitPendingSends(expectedTransaction);
+            Producer<K, V> current = awaitPendingSendsAndSetBusy();
+            boolean succeeded = false;
+            try {
+                runWithRecovery(operation, current, notifications);
+                succeeded = true;
+            } finally {
                 synchronized (this) {
-                    checkNotAborting();
-                    checkTransaction(expectedTransaction);
-                    // The callbacks may have sent other records. They may have failed, and the client waits for them while
-                    // this thread holds the monitor, which their callbacks may need. So wait for them first
-                    if (awaitedSends.equals(pendingSends)) {
-                        runWithRecovery(operation, notifications);
-                        if (completesTransaction) {
-                            completeTransaction();
-                        }
-                        done = true;
+                    busy = false;
+                    if (succeeded && completesTransaction) {
+                        completeTransaction();
+                    } else {
+                        recoverIfNeeded();
                     }
                 }
             }
@@ -156,15 +158,54 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         }
     }
 
-    private void runWithRecovery(ProducerOperation<K, V> operation, List<Runnable> notifications) {
+    private Producer<K, V> awaitPendingSendsAndSetBusy() {
+        long expectedTransaction;
+        synchronized (this) {
+            expectedTransaction = transactionNumber;
+        }
+        while (true) {
+            List<PendingSend<K, V>> awaitedSends = awaitPendingSends(expectedTransaction);
+            synchronized (this) {
+                checkNotBusy();
+                checkTransaction(expectedTransaction);
+                // The callbacks may have sent other records, which may have failed or wait for a recovery
+                if (awaitedSends.equals(pendingSends)) {
+                    Producer<K, V> current = currentProducer();
+                    busy = true;
+                    return current;
+                }
+            }
+        }
+    }
+
+    private void runWithRecovery(ProducerOperation<K, V> operation, Producer<K, V> current, List<Runnable> notifications) {
         try {
-            operation.run(currentProducer());
+            operation.run(current);
         } catch (RuntimeException e) {
             if (!isTransactionalIdExpired(e)) {
                 throw e;
             }
-            replayTransaction(notifications);
-            operation.run(currentProducer());
+            Producer<K, V> replacement;
+            synchronized (this) {
+                if (closed) {
+                    throw e;
+                }
+                replayTransaction(notifications);
+                replacement = currentProducer();
+            }
+            operation.run(replacement);
+        }
+    }
+
+    /**
+     * Schedules the recovery that {@link #recoverAndReplay} skipped while the transaction was busy.
+     */
+    private void recoverIfNeeded() {
+        synchronized (stateLock) {
+            if (!closed && inTransaction && pendingSends.stream().anyMatch(send -> send.awaitsRecovery().get())) {
+                long currentGeneration = generation;
+                recoveryExecutor().execute(() -> recoverAndReplay(currentGeneration));
+            }
         }
     }
 
@@ -173,7 +214,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         RuntimeException failure = new TransactionAbortedException();
         List<PendingSend<K, V>> failedSends;
         synchronized (this) {
-            checkNotAborting();
+            checkNotBusy();
             setAborting(true);
             failedSends = failSendsAwaitingRecovery(failure);
         }
@@ -370,7 +411,8 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         List<Runnable> notifications = new ArrayList<>();
         Producer<K, V> replacement = null;
         synchronized (this) {
-            if (closed || aborting || callbackGeneration != generation || !inTransaction) {
+            // See recoverIfNeeded() for a busy transaction
+            if (closed || aborting || busy || callbackGeneration != generation || !inTransaction) {
                 return;
             }
             try {
@@ -454,11 +496,11 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     }
 
     /**
-     * The abort doesn't hold the monitor, but the other transaction methods must not run until it has ended.
+     * The client is called without the monitor, but the other transaction methods must not run until that has ended.
      */
-    private void checkNotAborting() {
-        if (aborting) {
-            throw new IllegalStateException("The transaction is still being aborted");
+    private void checkNotBusy() {
+        if (aborting || busy) {
+            throw new IllegalStateException("Another method that uses the transaction has not ended yet");
         }
     }
 
@@ -555,7 +597,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private List<PendingSend<K, V>> awaitPendingSends(long expectedTransaction) {
         List<PendingSend<K, V>> sends;
         synchronized (this) {
-            checkNotAborting();
+            checkNotBusy();
             checkTransaction(expectedTransaction);
             sends = List.copyOf(pendingSends);
         }
