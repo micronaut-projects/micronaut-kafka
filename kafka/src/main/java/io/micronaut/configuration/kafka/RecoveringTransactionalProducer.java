@@ -366,6 +366,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                     send.notified().await();
                 }
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw new InterruptException(e);
             } catch (ExecutionException e) {
                 // The send has a result, which its future and callback report
