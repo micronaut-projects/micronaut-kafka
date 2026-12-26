@@ -62,6 +62,8 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private @Nullable Producer<K, V> producer;
     private boolean closed;
     private boolean inTransaction;
+    // The producer of the transaction was replaced, and the transaction was not started again
+    private boolean transactionLost;
     private long generation;
 
     public RecoveringTransactionalProducer(Supplier<Producer<K, V>> producerSupplier, @Nullable String transactionalId) {
@@ -79,6 +81,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         try {
             currentProducer().beginTransaction();
             inTransaction = true;
+            transactionLost = false;
             pendingSends.clear();
             generation++;
         } catch (RuntimeException e) {
@@ -88,6 +91,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             Producer<K, V> current = replaceProducer();
             current.beginTransaction();
             inTransaction = true;
+            transactionLost = false;
             pendingSends.clear();
             generation++;
         }
@@ -127,11 +131,12 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     @Override
     public synchronized void abortTransaction() {
         try {
-            // Without a producer, for example after a failed replacement, there is no transaction to abort
-            if (closed || producer != null) {
+            // The current producer, if there is one, knows nothing of a transaction that was lost
+            if (closed || !transactionLost) {
                 currentProducer().abortTransaction();
             }
         } finally {
+            transactionLost = false;
             completeTransaction();
         }
     }
@@ -319,6 +324,8 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         Producer<K, V> current = replaceProducer();
         generation++;
         current.beginTransaction();
+        // Before the sends, because their callbacks may abort the transaction
+        transactionLost = false;
         for (PendingSend<K, V> pendingSend : pendingSends) {
             dispatchSend(generation, pendingSend);
         }
@@ -329,16 +336,14 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         Producer<K, V> previous = producer;
         // If the replacement fails, the next operation creates another one
         producer = null;
-        Producer<K, V> replacement;
+        transactionLost = true;
         try {
-            replacement = createProducer();
-        } catch (RuntimeException | Error e) {
+            Producer<K, V> replacement = createProducer();
+            producer = replacement;
+            return replacement;
+        } finally {
             closeInBackground(previous);
-            throw e;
         }
-        producer = replacement;
-        closeProducer(previous, Duration.ZERO);
-        return replacement;
     }
 
     private void completeTransaction() {
