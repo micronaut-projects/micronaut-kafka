@@ -94,6 +94,10 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
      * Guarded by the monitor. Whether the client commits the transaction or adds offsets to it.
      */
     private boolean busy;
+    /**
+     * Guarded by the monitor. Whether the transaction is busy with a commit, which accepts no other records.
+     */
+    private boolean committing;
 
     public RecoveringTransactionalProducer(Supplier<Producer<K, V>> producerSupplier, @Nullable String transactionalId) {
         this.producerSupplier = producerSupplier;
@@ -138,7 +142,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private void runAfterPendingSends(ProducerOperation<K, V> operation, boolean completesTransaction) {
         List<Runnable> notifications = new ArrayList<>();
         try {
-            Producer<K, V> current = awaitPendingSendsAndSetBusy();
+            Producer<K, V> current = awaitPendingSendsAndSetBusy(completesTransaction);
             boolean succeeded = false;
             try {
                 runWithRecovery(operation, current, notifications);
@@ -146,6 +150,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             } finally {
                 synchronized (this) {
                     busy = false;
+                    committing = false;
                     if (succeeded && completesTransaction) {
                         completeTransaction();
                     } else {
@@ -158,7 +163,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
         }
     }
 
-    private Producer<K, V> awaitPendingSendsAndSetBusy() {
+    private Producer<K, V> awaitPendingSendsAndSetBusy(boolean completesTransaction) {
         long expectedTransaction;
         synchronized (this) {
             expectedTransaction = transactionNumber;
@@ -172,6 +177,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                 if (awaitedSends.equals(pendingSends)) {
                     Producer<K, V> current = currentProducer();
                     busy = true;
+                    committing = completesTransaction;
                     return current;
                 }
             }
@@ -190,7 +196,18 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                 if (closed) {
                     throw e;
                 }
-                replayTransaction(notifications);
+                try {
+                    replayTransaction(notifications);
+                } catch (RuntimeException replayFailure) {
+                    // Nothing else completes the records that were sent while the client was busy
+                    for (PendingSend<K, V> send : pendingSends) {
+                        if (send.claim()) {
+                            send.complete(null, replayFailure);
+                            notifications.add(() -> notifyCallback(send, null, replayFailure));
+                        }
+                    }
+                    throw replayFailure;
+                }
                 replacement = currentProducer();
             }
             operation.run(replacement);
@@ -258,6 +275,9 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             Producer<K, V> current = currentProducer();
             if (!inTransaction) {
                 return current.send(record, callback);
+            }
+            if (committing) {
+                throw new IllegalStateException("The transaction is being committed");
             }
             pendingSend = new PendingSend<>(record, callback);
             pendingSends.add(pendingSend);

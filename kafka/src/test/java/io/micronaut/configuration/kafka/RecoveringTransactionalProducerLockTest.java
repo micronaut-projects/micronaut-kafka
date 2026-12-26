@@ -513,6 +513,7 @@ class RecoveringTransactionalProducerLockTest {
                 assertThrows(IllegalStateException.class, () -> producer.get().commitTransaction());
                 assertThrows(IllegalStateException.class, () -> producer.get().sendOffsetsToTransaction(Map.of(), new ConsumerGroupMetadata("group")));
                 assertThrows(IllegalStateException.class, () -> producer.get().beginTransaction());
+                assertThrows(IllegalStateException.class, () -> producer.get().send(message("first")));
                 rejected.set(true);
                 super.commitTransaction();
             }
@@ -561,6 +562,34 @@ class RecoveringTransactionalProducerLockTest {
         assertNotNull(sent.get().get());
         assertTrue(replacedAfterTheEnd.get());
         assertEquals(1, replacement.uncommittedRecords().size());
+    }
+
+    @Test
+    void aFailedRecoveryCompletesTheSendsDuringTheCall() {
+        AtomicReference<Producer<String, String>> producer = new AtomicReference<>();
+        AtomicReference<Future<RecordMetadata>> sent = new AtomicReference<>();
+        CompletableFuture<Exception> callback = new CompletableFuture<>();
+        KafkaException failure = new KafkaException("init failed");
+        SenderThreadProducer expired = new SenderThreadProducer(false) {
+            @Override
+            public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
+                sent.set(producer.get().send(message("first"), (metadata, exception) -> callback.complete(exception)));
+                throw new InvalidPidMappingException("expired");
+            }
+        };
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public void initTransactions() {
+                throw failure;
+            }
+        };
+        producer.set(startTransaction(expired, replacement));
+
+        assertSame(failure, assertThrows(KafkaException.class, () ->
+            producer.get().sendOffsetsToTransaction(Map.of(), new ConsumerGroupMetadata("group"))));
+
+        assertSame(failure, assertThrows(ExecutionException.class, sent.get()::get).getCause());
+        assertSame(failure, callback.join());
     }
 
     @Test
