@@ -18,7 +18,7 @@ import scala.jdk.CollectionConverters.*
 @Requires(property = "spec.name", value = "WordCountStreamTest")
 // tag::clazz[]
 @Factory
-class WordCountStream {
+class WordCountStream:
 // end::clazz[]
 
   // tag::wordCountStream[]
@@ -77,4 +77,3 @@ class WordCountStream {
   def myOtherKStream(@Named("my-other-stream") builder: ConfiguredStreamBuilder): KStream[String, String] =
     builder.stream("my-other-stream")
   // end::myOtherStream[]
-}

@@ -38,4 +38,6 @@ class ProductListener {
     val brand = record.key // <3>
     log.info("Got Product - {} by {}", product.name, brand)
   // end::consumeRecord[]
+// tag::clazz[]
 }
+// end::clazz[]

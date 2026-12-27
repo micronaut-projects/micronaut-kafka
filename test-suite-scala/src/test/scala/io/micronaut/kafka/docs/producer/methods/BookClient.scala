@@ -21,4 +21,6 @@ trait BookClient {
   @Topic(Array("my-books"))
   def sendBooks(@KafkaKey author: String, book: Flux[Book]): Flux[RecordMetadata]
   //end::flux[]
+//tag::clazz[]
 }
+//end::clazz[]

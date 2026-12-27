@@ -14,7 +14,7 @@ import io.micronaut.context.annotation.Requires
     value = ErrorStrategyValue.RETRY_CONDITIONALLY_ON_ERROR
   )
 )
-class ConditionalRetryListener extends ConditionalRetryBehaviourHandler {
+class ConditionalRetryListener extends ConditionalRetryBehaviourHandler:
 
   override def conditionalRetryBehaviour(exception: KafkaListenerException): ConditionalRetryBehaviour =
     if shouldRetry(exception) then ConditionalRetryBehaviour.RETRY else ConditionalRetryBehaviour.SKIP
@@ -23,4 +23,3 @@ class ConditionalRetryListener extends ConditionalRetryBehaviourHandler {
 // end::annotation[]
 
   private def shouldRetry(exception: KafkaListenerException): Boolean = true
-}

@@ -8,7 +8,7 @@ import reactor.core.publisher.Flux
 @Requires(property = "spec.name", value = "BatchBookListenerTest")
 // tag::clazz[]
 @KafkaClient(batch = true)
-trait BookClient {
+trait BookClient:
 // end::clazz[]
 
   // tag::lists[]
@@ -30,4 +30,3 @@ trait BookClient {
   @Topic(Array("books"))
   def send(books: Flux[Book]): Flux[RecordMetadata]
   // end::flux[]
-}
