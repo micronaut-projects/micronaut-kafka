@@ -9,6 +9,7 @@ opentracing-kafka-client = '0.1.15'
 opentracing-mock = '0.33.0'
 zipkin-brave-kafka-clients = '6.3.1'
 lz4-java = '1.17.0'
+snappy-java = '1.1.10.13'
 okafka = '23.26.1.0'
 # OKafka is built on kafka-clients 3.9 and fails to load on the 4.x line
 okafka-kafka-clients = '3.9.2'
@@ -27,6 +28,7 @@ micronaut-core = { module = 'io.micronaut:micronaut-core-bom', version.ref = 'mi
 managed-kafka-clients = { module = 'org.apache.kafka:kafka-clients', version.ref = 'managed-kafka' }
 managed-kafka-streams = { module = 'org.apache.kafka:kafka-streams', version.ref = 'managed-kafka' }
 lz4-java = { module = 'at.yawk.lz4:lz4-java', version.ref = 'lz4-java' }
+snappy-java = { module = 'org.xerial.snappy:snappy-java', version.ref = 'snappy-java' }
 
 opentracing-kafka-client = { module = 'io.opentracing.contrib:opentracing-kafka-client', version.ref = 'opentracing-kafka-client' }
 opentracing-mock = { module = 'io.opentracing:opentracing-mock', version.ref = 'opentracing-mock' }
