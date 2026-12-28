@@ -161,20 +161,15 @@ class RecoveringTransactionalProducerLockTest {
         }, "tx");
         producer.beginTransaction();
         CompletableFuture<Future<RecordMetadata>> fromCallback = new CompletableFuture<>();
-        producer.send(message("first"));
-        producer.send(message("second"), (metadata, exception) -> {
-            try {
-                replacing.await();
-            } catch (InterruptedException e) {
-                throw new InterruptException(e);
-            }
+        producer.send(message("first"), (metadata, exception) -> {
+            // Only now, because an earlier recovery would send this record again and run its callback on another thread
+            expired.errorNext(new InvalidPidMappingException("expired"));
+            await(replacing);
             fromCallback.complete(producer.send(message("third")));
         });
+        producer.send(message("second"));
 
-        expired.onSenderThread(() -> {
-            expired.errorNext(new InvalidPidMappingException("expired"));
-            expired.completeNext();
-        });
+        expired.onSenderThread(expired::completeNext);
 
         assertNotNull(fromCallback.get().get());
         producer.commitTransaction();
