@@ -11,7 +11,7 @@ zipkin-brave-kafka-clients = '6.3.1'
 lz4-java = '1.16.0'
 okafka = '23.26.1.0'
 # OKafka is built on kafka-clients 3.9 and fails to load on the 4.x line
-okafka-kafka-clients = '3.9.2'
+okafka-kafka-clients = '4.4.0'
 okafka-ojdbc = '23.26.4.0.0'
 
 micronaut-cache = "6.2.0"
