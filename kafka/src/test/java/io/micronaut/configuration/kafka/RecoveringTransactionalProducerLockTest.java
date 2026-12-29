@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -55,6 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -66,6 +68,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class RecoveringTransactionalProducerLockTest {
+    private static final List<KafkaException> RECOVERY_FAILURES =
+        List.of(new KafkaException("init failed"), new InvalidPidMappingException("expired again"));
 
     @Test
     void flushCompletesPendingSends() throws Exception {
@@ -870,11 +874,13 @@ class RecoveringTransactionalProducerLockTest {
     private static void completesTheSendsThatACallbackWaitsFor(Consumer<Producer<String, String>> operation, Class<? extends Exception> expected) {
         SenderThreadProducer expired = new SenderThreadProducer(false);
         Producer<String, String> producer = startTransaction(expired);
-        AtomicInteger callbacks = new AtomicInteger();
+        List<String> callbacks = new CopyOnWriteArrayList<>();
         CompletableFuture<Throwable> fromCallback = new CompletableFuture<>();
-        Future<RecordMetadata> first = producer.send(message("first"), (metadata, exception) -> callbacks.incrementAndGet());
-        producer.send(message("second"), (metadata, exception) ->
-            fromCallback.complete(assertThrows(ExecutionException.class, first::get).getCause()));
+        Future<RecordMetadata> first = producer.send(message("first"), (metadata, exception) -> callbacks.add("first"));
+        producer.send(message("second"), (metadata, exception) -> {
+            callbacks.add("second");
+            fromCallback.complete(assertThrows(ExecutionException.class, first::get).getCause());
+        });
 
         // The recovery needs the monitor
         synchronized (producer) {
@@ -883,7 +889,44 @@ class RecoveringTransactionalProducerLockTest {
         }
 
         assertInstanceOf(expected, fromCallback.join());
-        assertEquals(1, callbacks.get());
+        assertEquals(List.of("first", "second"), callbacks);
+    }
+
+    @Test
+    void abortCompletesTheLaterSendsThatACallbackWaitsFor() throws Exception {
+        completesTheLaterSendsThatACallbackWaitsFor(Producer::abortTransaction);
+    }
+
+    @Test
+    void closeCompletesTheLaterSendsThatACallbackWaitsFor() throws Exception {
+        completesTheLaterSendsThatACallbackWaitsFor(Producer::close);
+    }
+
+    private static void completesTheLaterSendsThatACallbackWaitsFor(Consumer<Producer<String, String>> operation) throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        Producer<String, String> producer = startTransaction(expired);
+        CompletableFuture<Future<RecordMetadata>> second = new CompletableFuture<>();
+        CompletableFuture<Void> waited = new CompletableFuture<>();
+        producer.send(message("first"), (metadata, exception) -> {
+            try {
+                second.join().get();
+                waited.complete(null);
+            } catch (ExecutionException e) {
+                // also a result
+                waited.complete(null);
+            } catch (InterruptedException e) {
+                waited.completeExceptionally(e);
+            }
+        });
+        second.complete(producer.send(message("second")));
+
+        // The recovery needs the monitor
+        synchronized (producer) {
+            expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+            operation.accept(producer);
+        }
+
+        waited.get();
     }
 
     @Test
@@ -969,13 +1012,356 @@ class RecoveringTransactionalProducerLockTest {
     void aCallbackCanCallTheProducerWhileTheTransactionIsAborted() {
         SenderThreadProducer kafka = new SenderThreadProducer(false);
         Producer<String, String> producer = startTransaction(kafka);
-        CompletableFuture<Future<RecordMetadata>> fromCallback = new CompletableFuture<>();
-        producer.send(message("first"), (metadata, exception) -> fromCallback.complete(producer.send(message("second"))));
+        CompletableFuture<Map<?, ?>> metrics = new CompletableFuture<>();
+        CompletableFuture<Exception> rejected = new CompletableFuture<>();
+        producer.send(message("first"), (metadata, exception) -> {
+            metrics.complete(producer.metrics());
+            rejected.complete(assertThrows(IllegalStateException.class, () -> producer.send(message("second"))));
+        });
 
         producer.abortTransaction();
 
-        assertTrue(fromCallback.join().isDone());
+        assertNotNull(metrics.join());
+        assertNotNull(rejected.join());
         assertTrue(kafka.transactionAborted());
+    }
+
+    @Test
+    void aRecordIsNotSentOutsideOfItsTransaction() {
+        AtomicReference<Producer<String, String>> producer = new AtomicReference<>();
+        List<String> sent = new CopyOnWriteArrayList<>();
+        SenderThreadProducer kafka = new SenderThreadProducer(true) {
+            @Override
+            public Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback) {
+                // The Kafka client keeps the record, even if it then fails because of the state of the transaction
+                sent.add(record.value());
+                return super.send(record, callback);
+            }
+
+            @Override
+            public void abortTransaction() {
+                super.abortTransaction();
+                // After the client has dropped the pending records
+                assertThrows(IllegalStateException.class, () -> producer.get().send(message("during the abort")));
+            }
+        };
+        producer.set(startTransaction(kafka));
+        producer.get().send(message("first"));
+
+        producer.get().abortTransaction();
+        assertThrows(IllegalStateException.class, () -> producer.get().send(message("after the abort")));
+        producer.get().beginTransaction();
+        producer.get().send(message("second"));
+        producer.get().commitTransaction();
+        assertThrows(IllegalStateException.class, () -> producer.get().send(message("after the commit")));
+
+        assertEquals(List.of("first", "second"), sent);
+    }
+
+    @Test
+    void aDelayedCallbackCannotUseALaterTransaction() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer replacement = new RejectingProducer();
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch otherTransaction = new CountDownLatch(1);
+        CompletableFuture<Void> rejected = new CompletableFuture<>();
+        producer.send(message("rejected"), (metadata, exception) -> {
+            started.countDown();
+            await(otherTransaction);
+        });
+        producer.send(message("rejected"), (metadata, exception) -> {
+            try {
+                assertThrows(IllegalStateException.class, () -> producer.send(message("late")));
+                assertThrows(IllegalStateException.class, () -> producer.sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group")));
+                assertThrows(IllegalStateException.class, producer::commitTransaction);
+                assertThrows(IllegalStateException.class, producer::abortTransaction);
+                rejected.complete(null);
+            } catch (Throwable e) {
+                rejected.completeExceptionally(e);
+            }
+        });
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+        started.await();
+
+        producer.abortTransaction();
+        producer.beginTransaction();
+        otherTransaction.countDown();
+
+        rejected.get();
+        assertTrue(replacement.transactionInFlight());
+        Future<RecordMetadata> sent = producer.send(message("second"));
+        replacement.onSenderThread(replacement::completeNext);
+        assertNotNull(sent.get());
+        producer.commitTransaction();
+        assertEquals(List.of("second"), replacement.history().stream().map(ProducerRecord::value).toList());
+        assertEquals(List.of(), replacement.consumerGroupOffsetsHistory());
+    }
+
+    @Test
+    void aTransactionDoesNotWaitForTheCallbacksOfThePreviousOne() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer replacement = new RejectingProducer();
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch committed = new CountDownLatch(1);
+        List<String> callbacks = new CopyOnWriteArrayList<>();
+        CompletableFuture<Void> ended = new CompletableFuture<>();
+        producer.send(message("rejected"), (metadata, exception) -> {
+            started.countDown();
+            await(committed);
+            callbacks.add("first");
+        });
+        producer.send(message("rejected"), (metadata, exception) -> {
+            callbacks.add("second");
+            ended.complete(null);
+        });
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+        started.await();
+        producer.abortTransaction();
+        producer.beginTransaction();
+
+        producer.send(message("other"), (metadata, exception) -> callbacks.add("other"));
+        replacement.onSenderThread(replacement::completeNext);
+        producer.flush();
+        producer.commitTransaction();
+        committed.countDown();
+
+        ended.get();
+        assertEquals(List.of("other", "first", "second"), callbacks);
+        assertTrue(replacement.transactionCommitted());
+    }
+
+    @Test
+    void aCommitThatHasStartedAcceptsOnlyTheSendsOfItsCallbacks() throws Exception {
+        SenderThreadProducer kafka = new SenderThreadProducer(false);
+        Producer<String, String> producer = startTransaction(kafka);
+        CompletableFuture<Future<RecordMetadata>> fromCallback = new CompletableFuture<>();
+        producer.send(message("first"), (metadata, exception) -> fromCallback.complete(producer.send(message("second"))));
+        CompletableFuture<Void> committed = new CompletableFuture<>();
+        startAndAwaitWaiting(producer::commitTransaction, committed);
+
+        assertThrows(IllegalStateException.class, () -> producer.send(message("late")));
+        kafka.onSenderThread(kafka::completeNext);
+        assertThrows(IllegalStateException.class, () -> producer.send(message("late")));
+        assertFalse(committed.isDone());
+        kafka.onSenderThread(kafka::completeNext);
+
+        committed.get();
+        assertNotNull(fromCallback.get().get());
+        assertEquals(List.of("first", "second"), kafka.history().stream().map(ProducerRecord::value).toList());
+    }
+
+    @Test
+    void aTransactionAcceptsSendsAfterAFailedCommit() throws Exception {
+        SenderThreadProducer kafka = new RejectingProducer();
+        Producer<String, String> producer = startTransaction(kafka);
+        producer.send(message("rejected"));
+        assertThrows(KafkaException.class, producer::commitTransaction);
+        assertNotNull(producer.send(message("same transaction")));
+
+        producer.abortTransaction();
+        producer.beginTransaction();
+        Future<RecordMetadata> sent = producer.send(message("next transaction"));
+        kafka.onSenderThread(kafka::completeNext);
+        assertNotNull(sent.get());
+        producer.commitTransaction();
+
+        assertEquals(List.of("next transaction"), kafka.history().stream().map(ProducerRecord::value).toList());
+    }
+
+    @Test
+    void offsetsDoNotWaitForLaterSends() throws Exception {
+        SenderThreadProducer kafka = new SenderThreadProducer(false);
+        Producer<String, String> producer = startTransaction(kafka);
+        producer.send(message("first"));
+        CompletableFuture<Void> added = new CompletableFuture<>();
+        startAndAwaitWaiting(() -> producer.sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group")), added);
+        Future<RecordMetadata> later = producer.send(message("later"));
+
+        kafka.onSenderThread(kafka::completeNext);
+
+        added.get();
+        assertFalse(later.isDone());
+        kafka.onSenderThread(kafka::completeNext);
+        producer.commitTransaction();
+        assertEquals(2, kafka.history().size());
+        assertEquals(List.of(Map.of("group", offsets(1))), kafka.consumerGroupOffsetsHistory());
+    }
+
+    @Test
+    void aFailedRecoveryDoesNotSendTheRecordsLater() {
+        for (KafkaException failure : RECOVERY_FAILURES) {
+            aFailedRecoveryDoesNotSendTheRecordsLater(failure);
+        }
+    }
+
+    private static void aFailedRecoveryDoesNotSendTheRecordsLater(KafkaException failure) {
+        AtomicReference<Producer<String, String>> producer = new AtomicReference<>();
+        AtomicInteger callbacks = new AtomicInteger();
+        SenderThreadProducer expired = new SenderThreadProducer(false) {
+            @Override
+            public void sendOffsetsToTransaction(Map<TopicPartition, OffsetAndMetadata> offsets, ConsumerGroupMetadata groupMetadata) {
+                producer.get().send(message("first"), (metadata, exception) -> callbacks.incrementAndGet());
+                onSenderThread(() -> errorNext(new InvalidPidMappingException("expired")));
+                awaitQueuedRecoveries(producer.get());
+                throw new InvalidPidMappingException("expired");
+            }
+        };
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public void initTransactions() {
+                throw failure;
+            }
+        };
+        SenderThreadProducer third = new SenderThreadProducer(true);
+        producer.set(startTransaction(expired, replacement, third));
+
+        assertSame(failure, assertThrows(KafkaException.class, () ->
+            producer.get().sendOffsetsToTransaction(offsets(1), new ConsumerGroupMetadata("group"))));
+
+        awaitQueuedRecoveries(producer.get());
+        assertFalse(third.transactionInitialized());
+        assertEquals(List.of(), third.uncommittedRecords());
+        Awaitility.await().until(() -> callbacks.get() == 1);
+        assertThrows(KafkaException.class, producer.get()::commitTransaction);
+        assertFalse(third.transactionInitialized());
+    }
+
+    @Test
+    void aFailedRecoveryFailsTheCommitAlthoughAllRecordsHadSucceeded() {
+        for (KafkaException failure : RECOVERY_FAILURES) {
+            aFailedRecoveryFailsTheCommitAlthoughAllRecordsHadSucceeded(failure);
+        }
+    }
+
+    private static void aFailedRecoveryFailsTheCommitAlthoughAllRecordsHadSucceeded(KafkaException failure) {
+        SenderThreadProducer expired = new SenderThreadProducer(true);
+        expired.commitTransactionException = new InvalidPidMappingException("expired");
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public void initTransactions() {
+                throw failure;
+            }
+        };
+        SenderThreadProducer third = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, replacement, third);
+        producer.send(message("first"));
+
+        assertSame(failure, assertThrows(KafkaException.class, producer::commitTransaction));
+
+        assertSame(failure, assertThrows(KafkaException.class, producer::commitTransaction).getCause());
+        assertFalse(third.transactionInitialized());
+    }
+
+    @Test
+    void aTransactionAcceptsNoSendsAfterAFailedRecovery() {
+        KafkaException failure = new InvalidPidMappingException("expired again");
+        SenderThreadProducer expired = new SenderThreadProducer(true);
+        expired.commitTransactionException = new InvalidPidMappingException("expired");
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public void initTransactions() {
+                throw failure;
+            }
+
+            @Override
+            public synchronized Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback) {
+                // as the Kafka client does after a fatal error
+                throw new KafkaException("Cannot perform send", failure);
+            }
+
+            @Override
+            public void abortTransaction() {
+                // nothing to abort
+            }
+        };
+        SenderThreadProducer third = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, replacement, third);
+        producer.send(message("first"));
+        assertThrows(KafkaException.class, producer::commitTransaction);
+
+        assertSame(failure, assertThrows(KafkaException.class, () -> producer.send(message("second"))).getCause());
+
+        assertFalse(third.transactionInitialized());
+        producer.abortTransaction();
+        assertThrows(IllegalStateException.class, () -> producer.send(message("third")));
+    }
+
+    @Test
+    void aFailedRecoveryInTheBackgroundFailsTheCommit() throws Exception {
+        for (KafkaException failure : RECOVERY_FAILURES) {
+            aFailedRecoveryInTheBackgroundFailsTheCommit(failure);
+        }
+    }
+
+    private static void aFailedRecoveryInTheBackgroundFailsTheCommit(KafkaException failure) throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer replacement = new SenderThreadProducer(true) {
+            @Override
+            public void initTransactions() {
+                throw failure;
+            }
+
+            @Override
+            public void commitTransaction() {
+                // as the Kafka client does after a fatal error
+                throw new KafkaException("Cannot execute transactional method", failure);
+            }
+        };
+        SenderThreadProducer third = new SenderThreadProducer(true);
+        Producer<String, String> producer = startTransaction(expired, replacement, third);
+        Future<RecordMetadata> succeeded = producer.send(message("first"));
+        expired.onSenderThread(expired::completeNext);
+        assertNotNull(succeeded.get());
+        Future<RecordMetadata> sent = producer.send(message("second"));
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+        assertSame(failure, assertThrows(ExecutionException.class, sent::get).getCause());
+        awaitQueuedRecoveries(producer);
+
+        assertSame(failure, assertThrows(KafkaException.class, producer::commitTransaction).getCause());
+
+        assertFalse(third.transactionInitialized());
+    }
+
+    @Test
+    void theCallbacksOfAReplayKeepTheirOrder() throws Exception {
+        SenderThreadProducer expired = new SenderThreadProducer(false);
+        SenderThreadProducer replacement = new RejectingProducer() {
+            @Override
+            public Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback) {
+                Future<RecordMetadata> sent = super.send(record, callback);
+                // Before the replay has ended
+                onSenderThread(this::completeNext);
+                return sent;
+            }
+        };
+        Producer<String, String> producer = startTransaction(expired, replacement);
+        List<String> callbacks = new CopyOnWriteArrayList<>();
+        CountDownLatch replayed = new CountDownLatch(1);
+        CountDownLatch flushed = new CountDownLatch(1);
+        AtomicReference<Thread> thread = new AtomicReference<>();
+        producer.send(message("rejected"), (metadata, exception) -> {
+            thread.set(Thread.currentThread());
+            replayed.countDown();
+            await(flushed);
+            callbacks.add("rejected");
+        });
+        Future<RecordMetadata> second = producer.send(message("second"), (metadata, exception) -> callbacks.add("second"));
+        expired.onSenderThread(() -> expired.errorNext(new InvalidPidMappingException("expired")));
+        replayed.await();
+
+        // The callback that has to wait does not block the sender thread, and the result is available
+        assertNotNull(second.get());
+        Future<RecordMetadata> third = producer.send(message("third"), (metadata, exception) -> callbacks.add("third"));
+        assertNotNull(third.get());
+        assertEquals(List.of(), callbacks);
+        // The Kafka client does not allow a flush there
+        assertNotSame(replacement.sender, thread.get());
+        flushed.countDown();
+        producer.flush();
+
+        assertEquals(List.of("rejected", "second", "third"), callbacks);
     }
 
     @Test
@@ -1018,7 +1404,7 @@ class RecoveringTransactionalProducerLockTest {
         }
 
         @Override
-        public synchronized Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback) {
+        public Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback) {
             if (record.value().equals("rejected")) {
                 throw new KafkaException("send failed");
             }

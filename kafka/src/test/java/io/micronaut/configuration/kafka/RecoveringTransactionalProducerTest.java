@@ -62,6 +62,7 @@ class RecoveringTransactionalProducerTest {
             new RecoveringTransactionalProducer<>(() -> producer, "tx");
 
         recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
         Future<RecordMetadata> future = recoveringProducer.send(RECORD);
 
         assertNotNull(assertDoesNotThrow(() -> future.get()));
