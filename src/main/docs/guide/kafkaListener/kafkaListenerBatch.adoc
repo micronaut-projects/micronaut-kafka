@@ -12,6 +12,9 @@ snippet::io.micronaut.kafka.docs.consumer.batch.BookListener[tags="imports,clazz
 <2> The method defines that it receives a list of `Book` instances
 <3> The method processes the entire batch
 
+[.multi-language-text.lang-scala]
+NOTE: Declare the batch as a `java.util.List`, an array or a reactive type. A Scala `List` is not supported here. The examples import `java.util.List` as `JList`.
+
 Note in the previous case offsets will automatically be committed for the whole batch by default when the method returns without error.
 
 == Manually Committing Offsets with Batch
