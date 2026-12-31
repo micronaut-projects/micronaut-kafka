@@ -18,11 +18,14 @@ package io.micronaut.configuration.kafka.processor;
 import io.micronaut.configuration.kafka.ConsumerRecordInterceptor;
 import io.micronaut.configuration.kafka.KafkaConsumerProcessingObserver;
 import io.micronaut.configuration.kafka.ConsumerAware;
+import io.micronaut.configuration.kafka.ConsumerRegistrar;
 import io.micronaut.configuration.kafka.ConsumerRegistry;
 import io.micronaut.configuration.kafka.ConsumerSeekAware;
 import io.micronaut.configuration.kafka.ProducerRegistry;
 import io.micronaut.configuration.kafka.TransactionalProducerRegistry;
 import io.micronaut.configuration.kafka.annotation.ConsumerCreationStrategy;
+import io.micronaut.configuration.kafka.annotation.ErrorStrategy;
+import io.micronaut.configuration.kafka.annotation.ErrorStrategyValue;
 import io.micronaut.configuration.kafka.annotation.KafkaKey;
 import io.micronaut.configuration.kafka.annotation.KafkaListener;
 import io.micronaut.configuration.kafka.annotation.OffsetReset;
@@ -54,6 +57,7 @@ import io.micronaut.core.async.publisher.Publishers;
 import io.micronaut.core.bind.annotation.Bindable;
 import io.micronaut.core.naming.NameUtils;
 import io.micronaut.core.order.OrderUtil;
+import io.micronaut.core.propagation.PropagatedContext;
 import io.micronaut.core.type.Argument;
 import io.micronaut.core.util.ArgumentUtils;
 import io.micronaut.core.util.CollectionUtils;
@@ -69,6 +73,7 @@ import io.micronaut.runtime.graceful.GracefulShutdownCapable;
 import io.micronaut.scheduling.ScheduledExecutorTaskScheduler;
 import io.micronaut.scheduling.TaskExecutors;
 import io.micronaut.scheduling.TaskScheduler;
+import io.micronaut.scheduling.instrument.InstrumentedExecutorService;
 import jakarta.annotation.PreDestroy;
 import jakarta.inject.Named;
 import jakarta.inject.Singleton;
@@ -107,7 +112,11 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -123,7 +132,7 @@ import java.util.regex.PatternSyntaxException;
 @Requires(beans = KafkaDefaultConfiguration.class)
 @Internal
 class KafkaConsumerProcessor
-        implements ExecutableMethodProcessor<Topic>, AutoCloseable, ConsumerRegistry, GracefulShutdownCapable {
+        implements ExecutableMethodProcessor<Topic>, AutoCloseable, ConsumerRegistrar, ConsumerRegistry, GracefulShutdownCapable {
 
     private static final Logger LOG = LoggerFactory.getLogger(KafkaConsumerProcessor.class);
     private static final ByteArrayDeserializer DEFAULT_KEY_DESERIALIZER = new ByteArrayDeserializer();
@@ -136,6 +145,9 @@ class KafkaConsumerProcessor
     @SuppressWarnings("rawtypes")
     private final AbstractKafkaConsumerConfiguration defaultConsumerConfiguration;
     private final Map<String, ConsumerState> consumers = new ConcurrentHashMap<>();
+    private final Set<String> startingConsumerIds = ConcurrentHashMap.newKeySet();
+    private Set<String> reloadingConsumerIds = Set.of();
+    private boolean stopping;
     private final Set<Class<?>> perClassConsumers = ConcurrentHashMap.newKeySet();
 
     private final ConsumerRecordBinderRegistry binderRegistry;
@@ -146,7 +158,7 @@ class KafkaConsumerProcessor
     private final ProducerRegistry producerRegistry;
     private final TransactionalProducerRegistry transactionalProducerRegistry;
     private final BatchConsumerRecordsBinderRegistry batchBinderRegistry;
-    private final AtomicInteger clientIdGenerator = new AtomicInteger(10);
+    private int clientIdSequence = 10;
     private final ApplicationEventPublisher<KafkaConsumerStartedPollingEvent> kafkaConsumerStartedPollingEventPublisher;
     private final ApplicationEventPublisher<KafkaConsumerSubscribedEvent> kafkaConsumerSubscribedEventPublisher;
     private final ConditionalRetryBehaviourHandler conditionalRetryBehaviourHandler;
@@ -365,13 +377,65 @@ class KafkaConsumerProcessor
         final boolean batch = primaryMethod.isTrue(KafkaListener.class, "batch");
         final NonBlockingRetryTopics nonBlockingRetryTopics = NonBlockingRetryTopics.create(consumerAnnotation, topicAnnotations, batch);
         configureDeserializers(methods, consumerConfiguration, nonBlockingRetryTopics);
-        submitConsumerThreads(beanDefinition, primaryMethod, clientId, groupId, offsetStrategy, topicAnnotations,
+        submitConsumerThreads(beanDefinition, clientId, groupId, offsetStrategy, topicAnnotations,
             consumerAnnotation, consumerConfiguration, properties, beanType, methods, uniqueGroupIdDeleteOnShutdown);
     }
 
     @Override
+    public <K, V> void register(RegistrationContext<K, V> context) {
+        String id = context.id();
+        Consumer<K, V> consumer = context.consumer();
+        reserveRegistrationId(id);
+        try {
+            var definition = beanContext.getBeanDefinition(ProgrammaticListener.class);
+            var method = definition.getRequiredMethod("receive", ConsumerRecord.class);
+            List<ExecutableMethod<?, ?>> methods = List.of(method);
+            var topics = List.of(AnnotationValue.builder(Topic.class).value(context.topic()).build());
+            var errorStrategy = AnnotationValue.builder(ErrorStrategy.class)
+                .value(ErrorStrategyValue.RESUME_AT_NEXT_RECORD).build();
+            var annotation = AnnotationValue.builder(KafkaListener.class).member("errorStrategy", errorStrategy).build();
+            var info = new ConsumerInfo(id, consumer.groupMetadata().groupId(), context.offsetStrategy(),
+                annotation, context.configuration(), methods, topics,
+                matchingInterceptors(definition, methods));
+            startConsumer(info, topics, new ProgrammaticListener<>(context.listener(), context.exceptionHandler()), consumer, false);
+        } finally {
+            startingConsumerIds.remove(id);
+        }
+    }
+
+    synchronized void reserveIdsForReload(Set<String> ids) {
+        reloadingConsumerIds = Set.copyOf(ids);
+    }
+
+    synchronized Set<String> stopAcceptingRegistrationsForReload() {
+        stopping = true;
+        Set<String> ids = new LinkedHashSet<>();
+        consumers.forEach((id, state) -> {
+            if (state.consumerBean instanceof ProgrammaticListener<?, ?>) {
+                ids.add(id);
+            }
+        });
+        return ids;
+    }
+
+    /**
+     * After registration has stopped, wait for the poll loops without initiating shutdown
+     * or waiting for asynchronous listener results that do not occupy a polling worker.
+     */
+    CompletableFuture<Void> pollLoopsStopped() {
+        return CompletableFuture.allOf(consumers.values().stream()
+            .map(ConsumerState::getShutdownFuture)
+            .toArray(CompletableFuture[]::new));
+    }
+
+    private synchronized List<ConsumerState> beginShutdown() {
+        stopping = true;
+        return List.copyOf(consumers.values());
+    }
+
+    @Override
     public CompletableFuture<Void> shutdownGracefully() {
-        List<ConsumerState> consumerStates = List.copyOf(consumers.values());
+        List<ConsumerState> consumerStates = beginShutdown();
         if (consumerStates.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
@@ -402,8 +466,9 @@ class KafkaConsumerProcessor
      * they can still be looked up by ID until this processor is destroyed.
      */
     void stopConsumers() {
-        consumers.values().forEach(ConsumerState::requestShutdown);
-        consumers.values().forEach(state -> {
+        var states = beginShutdown();
+        states.forEach(ConsumerState::requestShutdown);
+        states.forEach(state -> {
             if (state.isActive()) {
                 state.wakeUp();
             }
@@ -419,6 +484,8 @@ class KafkaConsumerProcessor
         try {
             if (consumerBean instanceof KafkaListenerExceptionHandler kle) {
                 kle.handle(kafkaListenerException);
+            } else if (consumerBean instanceof ProgrammaticListener<?, ?> listener && listener.handler() != null) {
+                listener.handler().handle(kafkaListenerException);
             } else {
                 exceptionHandler.handle(kafkaListenerException);
             }
@@ -706,9 +773,7 @@ class KafkaConsumerProcessor
         LOG.debug("Using value deserializer [{}] for Kafka listener: {}", valueDeserializerClass, logMethod);
     }
 
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     private void submitConsumerThreads(final BeanDefinition<?> beanDefinition,
-                                       final ExecutableMethod<?, ?> method,
                                        final String clientId,
                                        final String groupId,
                                        final OffsetStrategy offsetStrategy,
@@ -721,45 +786,148 @@ class KafkaConsumerProcessor
                                        boolean uniqueGroupIdDeleteOnShutdown) {
         final int consumerThreads = consumerAnnotation.intValue("threads").orElse(1);
         for (int i = 0; i < consumerThreads; i++) {
-            final String finalClientId;
-            if (clientId != null) {
-                if (consumerThreads > 1 || consumers.containsKey(clientId)) {
-                    finalClientId = clientId + '-' + clientIdGenerator.incrementAndGet();
-                } else {
-                    finalClientId = clientId;
+            String reservedId = reserveListenerId(clientId, consumerThreads);
+            try {
+                if (clientId != null) {
+                    properties.put(ConsumerConfig.CLIENT_ID_CONFIG, reservedId);
                 }
-                properties.put(ConsumerConfig.CLIENT_ID_CONFIG, finalClientId);
-            } else {
-                finalClientId = "kafka-consumer-" + clientIdGenerator.incrementAndGet();
+                ConsumerInfo consumerInfo = new ConsumerInfo(reservedId, groupId, offsetStrategy,
+                    consumerAnnotation, properties, methods, topicAnnotations, matchingInterceptors(beanDefinition, methods));
+                startAnnotatedConsumer(consumerConfiguration, beanType, consumerInfo, topicAnnotations, uniqueGroupIdDeleteOnShutdown);
+            } finally {
+                startingConsumerIds.remove(reservedId);
             }
-            final Consumer<?, ?> kafkaConsumer = beanContext.createBean(Consumer.class, consumerConfiguration);
-            final Object consumerBean = beanContext.getBean(beanType);
+        }
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private void startAnnotatedConsumer(DefaultKafkaConsumerConfiguration<?, ?> consumerConfiguration,
+                                        Class<?> beanType, ConsumerInfo info, List<AnnotationValue<Topic>> topics,
+                                        boolean deleteGroupOnShutdown) {
+        Consumer<?, ?> kafkaConsumer = beanContext.createBean(Consumer.class, consumerConfiguration);
+        try {
+            Object consumerBean = beanContext.getBean(beanType);
             if (consumerBean instanceof ConsumerAware ca) {
-                //noinspection unchecked
                 ca.setKafkaConsumer(kafkaConsumer);
             }
-            final ConsumerInfo consumerInfo = new ConsumerInfo(
-                finalClientId,
-                groupId,
-                offsetStrategy,
-                consumerAnnotation,
-                properties,
-                methods,
-                topicAnnotations,
-                matchingInterceptors(beanDefinition, methods)
-            );
-            setupConsumerSubscription(method, topicAnnotations, consumerInfo, consumerBean, kafkaConsumer);
-            kafkaConsumerSubscribedEventPublisher.publishEvent(new KafkaConsumerSubscribedEvent(kafkaConsumer));
-            final ConsumerState consumerState = consumerInfo.isBatch ?
-                new ConsumerStateBatch(this, consumerInfo, kafkaConsumer, consumerBean) :
-                new ConsumerStateSingle(this, consumerInfo, kafkaConsumer, consumerBean);
-            consumers.put(finalClientId, consumerState);
-            if (uniqueGroupIdDeleteOnShutdown) {
-                KafkaConsumerGroupManager consumerGroupManager = kafkaConsumerGroupManager.get();
-                consumerGroupManager.registerConsumerForGroupDeletion(finalClientId, consumerState);
-                consumerGroupManager.registerConsumerGroupIdForDeletion(groupId);
+            startConsumer(info, topics, consumerBean, kafkaConsumer, deleteGroupOnShutdown);
+        } catch (RuntimeException | Error failure) {
+            try {
+                kafkaConsumer.close();
+            } catch (RuntimeException | Error closeFailure) {
+                if (closeFailure != failure) {
+                    failure.addSuppressed(closeFailure);
+                }
             }
-            executorService.submit(consumerState::threadPollLoop);
+            throw failure;
+        }
+    }
+
+    private synchronized void reserveRegistrationId(String id) {
+        ensureAcceptingRegistrations();
+        if (!tryReserveId(id)) {
+            throw new IllegalArgumentException("Consumer already registered: " + id);
+        }
+    }
+
+    private synchronized String reserveListenerId(@Nullable String clientId, int consumerThreads) {
+        ensureAcceptingRegistrations();
+        if (clientId != null && consumerThreads == 1 && tryReserveListenerId(clientId)) {
+            return clientId;
+        }
+        String prefix = clientId == null ? "kafka-consumer" : clientId;
+        String generatedId;
+        do {
+            generatedId = prefix + '-' + ++clientIdSequence;
+        } while (!tryReserveListenerId(generatedId));
+        return generatedId;
+    }
+
+    private boolean tryReserveListenerId(String id) {
+        return !reloadingConsumerIds.contains(id) && tryReserveId(id);
+    }
+
+    private boolean tryReserveId(String id) {
+        return !consumers.containsKey(id) && startingConsumerIds.add(id);
+    }
+
+    private void ensureAcceptingRegistrations() {
+        if (stopping) {
+            throw new IllegalStateException("Kafka consumers are shutting down");
+        }
+    }
+
+    private void startConsumer(ConsumerInfo info, List<AnnotationValue<Topic>> topics, Object consumerBean,
+                               Consumer<?, ?> kafkaConsumer, boolean deleteGroupOnShutdown) {
+        // The ID is reserved. Do not hold the processor lock while invoking Kafka or event listeners.
+        setupConsumerSubscription(info.method, topics, info, consumerBean, kafkaConsumer);
+        kafkaConsumerSubscribedEventPublisher.publishEvent(new KafkaConsumerSubscribedEvent(kafkaConsumer));
+        ConsumerState state = info.isBatch
+            ? new ConsumerStateBatch(this, info, kafkaConsumer, consumerBean)
+            : new ConsumerStateSingle(this, info, kafkaConsumer, consumerBean);
+        submitConsumer(info, state, deleteGroupOnShutdown);
+    }
+
+    private void submitConsumer(ConsumerInfo info, ConsumerState state, boolean deleteGroupOnShutdown) {
+        // Submit outside the processor lock. A worker may poll only after shutdown can see the registration.
+        var ready = new CompletableFuture<Boolean>();
+        var accepted = new CompletableFuture<Boolean>();
+        Future<?> task = submitPollLoop(info.clientId, state, ready, accepted);
+        try {
+            // Annotated consumers can queue during startup. Runtime ownership requires an available worker.
+            boolean available = state.consumerBean instanceof ProgrammaticListener<?, ?>
+                ? ready.completeOnTimeout(false, 1, TimeUnit.SECONDS).join()
+                : ready.getNow(true);
+            if (!available) {
+                throw new IllegalStateException("No polling worker available for Kafka consumer " + info.clientId);
+            }
+            KafkaConsumerGroupManager manager = deleteGroupOnShutdown ? kafkaConsumerGroupManager.get() : null;
+            synchronized (this) {
+                ensureAcceptingRegistrations();
+                if (manager != null) {
+                    manager.registerConsumerForGroupDeletion(info.clientId, state);
+                    manager.registerConsumerGroupIdForDeletion(info.groupId);
+                }
+                consumers.put(info.clientId, state);
+            }
+            accepted.complete(true);
+        } catch (RuntimeException | Error e) {
+            accepted.complete(false);
+            cancelPollLoop(task);
+            throw e;
+        }
+    }
+
+    private Future<?> submitPollLoop(String id, ConsumerState state, CompletableFuture<Boolean> ready,
+                                     CompletableFuture<Boolean> accepted) {
+        var submittingThread = new AtomicReference<>(Thread.currentThread());
+        try {
+            // The poll loop outlives the operation that registered the consumer.
+            return PropagatedContext.empty().propagate(() -> executorService.submit(() -> {
+                if (Thread.currentThread() == submittingThread.get()) {
+                    // CallerRunsPolicy cannot provide a polling worker.
+                    ready.complete(false);
+                } else if (ready.complete(true) && accepted.join()) {
+                    state.threadPollLoop();
+                }
+            }));
+        } catch (RejectedExecutionException e) {
+            throw new IllegalStateException("Polling executor rejected Kafka consumer " + id, e);
+        } finally {
+            // The same worker can legitimately dequeue the task after submit returns.
+            submittingThread.set(null);
+        }
+    }
+
+    private void cancelPollLoop(Future<?> task) {
+        task.cancel(false);
+        // A pool occupied by long-lived consumers may never dequeue a cancelled task.
+        ExecutorService target = executorService;
+        while (target instanceof InstrumentedExecutorService instrumented) {
+            target = instrumented.getTarget();
+        }
+        if (target instanceof ThreadPoolExecutor pool && task instanceof Runnable runnable) {
+            pool.remove(runnable);
         }
     }
 
