@@ -30,6 +30,7 @@ import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.InvalidPidMappingException;
+import org.apache.kafka.common.errors.TransactionAbortedException;
 import org.apache.kafka.common.metrics.KafkaMetric;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -62,7 +63,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private @Nullable Producer<K, V> producer;
     private boolean closed;
     private boolean inTransaction;
-    // The producer of the transaction was replaced, and the transaction was not started again
+    // The producer of the last transaction was replaced, and no transaction was started since then
     private boolean transactionLost;
     private long generation;
 
@@ -129,15 +130,21 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     }
 
     @Override
-    public synchronized void abortTransaction() {
+    public void abortTransaction() {
+        List<FailedCallback> failedCallbacks = List.of();
         try {
-            // The current producer, if there is one, knows nothing of a transaction that was lost
-            if (closed || !transactionLost) {
-                currentProducer().abortTransaction();
+            synchronized (this) {
+                try {
+                    // Without a producer no transaction has started, and the current one knows nothing of a lost transaction
+                    if (closed || (producer != null && !transactionLost)) {
+                        currentProducer().abortTransaction();
+                    }
+                } finally {
+                    failedCallbacks = failTransaction(new TransactionAbortedException());
+                }
             }
         } finally {
-            transactionLost = false;
-            completeTransaction();
+            runCallbacks(failedCallbacks);
         }
     }
 
@@ -280,12 +287,16 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
             return false;
         }
         replayTransaction();
+        if (!inTransaction) {
+            // A callback has aborted the transaction
+            return false;
+        }
         retry.run(currentProducer());
         return true;
     }
 
     private void recoverAndReplay(long callbackGeneration) {
-        List<FailedCallback> failedCallbacks = new ArrayList<>();
+        List<FailedCallback> failedCallbacks = List.of();
         synchronized (this) {
             if (closed || callbackGeneration != generation || !inTransaction) {
                 return;
@@ -294,17 +305,40 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                 replayTransaction();
             } catch (RuntimeException e) {
                 LOG.warn("Failed to recover transactional producer [{}] after transactional id expiration: {}", transactionalId, e.getMessage(), e);
-                for (PendingSend<K, V> ps : new ArrayList<>(pendingSends)) {
-                    Callback callback = ps.complete(null, e);
-                    if (callback != null) {
-                        failedCallbacks.add(new FailedCallback(callback, e));
-                    }
-                }
-                completeTransaction();
+                failedCallbacks = failTransaction(e);
             }
         }
+        runCallbacks(failedCallbacks);
+    }
+
+    /**
+     * Ends the transaction and completes its sends that have no result yet.
+     *
+     * @param exception The failure
+     * @return The callbacks, which the caller runs once it has released the monitor
+     */
+    private List<FailedCallback> failTransaction(RuntimeException exception) {
+        // First, because the completion of a send may run code that uses this producer
+        List<PendingSend<K, V>> sends = List.copyOf(pendingSends);
+        completeTransaction();
+        List<FailedCallback> failedCallbacks = new ArrayList<>();
+        for (PendingSend<K, V> pendingSend : sends) {
+            Callback callback = pendingSend.complete(null, exception);
+            if (callback != null) {
+                failedCallbacks.add(new FailedCallback(callback, exception));
+            }
+        }
+        return failedCallbacks;
+    }
+
+    private static void runCallbacks(List<FailedCallback> failedCallbacks) {
         for (FailedCallback failedCallback : failedCallbacks) {
-            failedCallback.callback().onCompletion(null, failedCallback.exception());
+            try {
+                failedCallback.callback().onCompletion(null, failedCallback.exception());
+            } catch (RuntimeException e) {
+                // As the Kafka client does, so that the others still run
+                LOG.error("Error executing the callback of a failed transactional send: {}", e.getMessage(), e);
+            }
         }
     }
 
@@ -322,14 +356,19 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
     private void replayTransaction() {
         LOG.debug("Recreating transactional producer for transactional.id [{}] after Kafka expired the producer id", transactionalId);
         Producer<K, V> current = replaceProducer();
-        generation++;
+        long replayGeneration = ++generation;
         current.beginTransaction();
         // Before the sends, because their callbacks may abort the transaction
         transactionLost = false;
-        for (PendingSend<K, V> pendingSend : pendingSends) {
-            dispatchSend(generation, pendingSend);
-        }
         inTransaction = true;
+        // A copy, because the callbacks may also send other records
+        for (PendingSend<K, V> pendingSend : List.copyOf(pendingSends)) {
+            if (!inTransaction || generation != replayGeneration) {
+                // A callback has aborted the transaction, which failed the remaining sends
+                return;
+            }
+            dispatchSend(replayGeneration, pendingSend);
+        }
     }
 
     private Producer<K, V> replaceProducer() {
