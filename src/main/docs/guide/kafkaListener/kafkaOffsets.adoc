@@ -68,3 +68,6 @@ snippet::io.micronaut.kafka.docs.consumer.offsets.manual.ProductListener[tags="i
 <1> Committing offsets automatically is disabled
 <2> The listener method specifies that it receives the offset data and a `KafkaConsumer`
 <3> The `commitSync()` method is called once the record has been processed
+
+[.lang-typescript]
+NOTE: `ack()` and `commitSync()` wait for the broker. The TypeScript examples are annotated with `@ExecuteOn(TaskExecutors.MESSAGE_CONSUMER)`, so the methods run on the consumer thread and do not block an event loop.

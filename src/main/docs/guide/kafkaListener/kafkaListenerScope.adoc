@@ -13,4 +13,7 @@ snippet::io.micronaut.kafka.docs.consumer.scope.ProductListener[tags="imports,sc
 .Injecting the scoped bean into a listener
 snippet::io.micronaut.kafka.docs.consumer.scope.ProductListener[tags="listener", indent=0]
 
+[.lang-typescript]
+IMPORTANT: The scope belongs to the consumer thread, and a TypeScript listener runs on an event loop unless it is told otherwise. Annotate the listener method with `@ExecuteOn(TaskExecutors.MESSAGE_CONSUMER)`, as here, to run it on the consumer thread. The listener must not be annotated with `@OneObject`, which always runs on its event loop.
+
 The scoped bean is destroyed when the listener invocation completes, which makes it suitable for per-message state such as derived metadata, correlation data, or values that should stay stable for the duration of a single listener execution.
