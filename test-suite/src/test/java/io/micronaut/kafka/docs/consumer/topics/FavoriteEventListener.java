@@ -1,9 +1,12 @@
 package io.micronaut.kafka.docs.consumer.topics;
 
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import io.micronaut.configuration.kafka.annotation.KafkaKey;
 import io.micronaut.configuration.kafka.annotation.KafkaListener;
 import io.micronaut.configuration.kafka.annotation.Topic;
 import io.micronaut.context.annotation.Requires;
+import io.micronaut.serde.annotation.Serdeable;
 
 @Requires(property = "spec.name", value = "FavoriteEventListenerTest")
 @KafkaListener
@@ -18,14 +21,23 @@ public class FavoriteEventListener {
             // process the delete event for this customer
         }
     }
+
+    // The "type" property of the JSON tells the events apart
+    @Serdeable
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
+    @JsonSubTypes({
+        @JsonSubTypes.Type(value = FavoriteSaved.class, name = "saved"),
+        @JsonSubTypes.Type(value = FavoriteDeleted.class, name = "deleted")
+    })
+    sealed interface FavoriteEvent permits FavoriteSaved, FavoriteDeleted {
+    }
+
+    @Serdeable
+    record FavoriteSaved(String product) implements FavoriteEvent {
+    }
+
+    @Serdeable
+    record FavoriteDeleted(String product) implements FavoriteEvent {
+    }
     // end::commonSupertype[]
-
-    abstract static class FavoriteEvent {
-    }
-
-    static final class FavoriteSaved extends FavoriteEvent {
-    }
-
-    static final class FavoriteDeleted extends FavoriteEvent {
-    }
 }

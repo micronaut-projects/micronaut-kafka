@@ -7,6 +7,7 @@ import io.micronaut.configuration.kafka.annotation.OffsetStrategy
 import io.micronaut.configuration.kafka.annotation.Topic
 import io.micronaut.context.annotation.Requires
 import io.micronaut.kafka.docs.consumer.batch.Book
+import jakarta.inject.Singleton
 import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.ConsumerRecords
@@ -17,6 +18,7 @@ import java.util.*
 // end::imports[]
 
 @Requires(property = "spec.name", value = "BatchManualAckSpec")
+@Singleton
 internal class BookListener {
 
     // tag::method[]

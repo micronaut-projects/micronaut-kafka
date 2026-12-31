@@ -1,3 +1,4 @@
+from jakarta.inject import Singleton
 from java.lang import Long
 from java.util import Collections
 from micronaut.configuration.kafka.annotation import KafkaListener, OffsetReset, OffsetStrategy, Topic
@@ -8,6 +9,7 @@ from org.apache.kafka.common import TopicPartition
 
 
 @Requires(property="spec.name", value="BatchManualAckSpec")
+@Singleton
 class BookListener:
 
     # tag::method[]

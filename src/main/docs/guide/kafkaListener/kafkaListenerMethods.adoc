@@ -32,6 +32,9 @@ Kafka does not route records by `@MessageBody` type. If a topic intentionally ca
 
 snippet::io.micronaut.kafka.docs.consumer.topics.FavoriteEventListener[tags=commonSupertype, indent=0]
 
+[.lang-java.lang-kotlin.lang-groovy]
+The JSON of each event has a `type` property, so that it is deserialized to the right class.
+
 == Available Annotations
 
 There are a number of annotations available that allow you to specify how a method argument is bound.

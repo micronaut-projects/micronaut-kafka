@@ -7,8 +7,10 @@ import io.micronaut.configuration.kafka.annotation.Topic
 import io.micronaut.context.annotation.Requires
 import io.micronaut.kafka.docs.consumer.batch.Book
 import io.micronaut.messaging.Acknowledgement
+import jakarta.inject.Singleton
 
 @Requires(property = "spec.name", value = "BatchManualAckSpec")
+@Singleton
 internal class BookListener {
 
     // tag::method[]
