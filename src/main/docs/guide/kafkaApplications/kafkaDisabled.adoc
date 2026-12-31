@@ -8,7 +8,7 @@ You must, however, provide your own replacement implementations of any `@KafkaCl
 
 snippet::io.micronaut.kafka.docs.producer.fallback.MessageClientFallback[tags = 'imports,clazz']
 
-[.lang-java.lang-kotlin.lang-groovy.lang-python]
+[.lang-java.lang-kotlin.lang-groovy.lang-scala.lang-python]
 --
 <1> Only instantiate when `kafka.enabled` is set to `false`
 <2> Replace the `@KafkaClient` interface

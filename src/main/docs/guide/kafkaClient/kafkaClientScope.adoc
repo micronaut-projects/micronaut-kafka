@@ -17,7 +17,7 @@ The previous example can be tested in JUnit with the following test:
 
 snippet::io.micronaut.kafka.docs.producer.inject.BookSenderTest[tags=test, indent=0]
 
-[.lang-java.lang-kotlin.lang-groovy.lang-python]
+[.lang-java.lang-kotlin.lang-groovy.lang-scala.lang-python]
 --
 <1> A Kafka docker container is used
 <2> The `BookSender` is retrieved from the api:context.ApplicationContext[] and a `ProducerRecord` sent

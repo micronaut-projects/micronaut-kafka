@@ -116,7 +116,7 @@ snippet::io.micronaut.kafka.docs.consumer.config.ProductListener[tags=consumeRec
 
 == Receiving and returning Reactive Types
 
-[.lang-java.lang-kotlin.lang-groovy.lang-python]
+[.lang-java.lang-kotlin.lang-groovy.lang-scala.lang-python]
 In addition to common Java types and POJOs you can also define listener methods that receive a Reactive type such as a rx:Single[] or a Reactor `Mono`.
 
 [.lang-typescript]
@@ -124,7 +124,7 @@ In addition to common types and data classes you can also define listener method
 
 Add the library https://micronaut-projects.github.io/micronaut-reactor/latest/guide/[Micronaut Reactor] or https://micronaut-projects.github.io/micronaut-rxjava3/latest/guide/[Micronaut RxJava 3] to your application's dependencies.
 
-[.lang-java.lang-kotlin.lang-groovy.lang-python]
+[.lang-java.lang-kotlin.lang-groovy.lang-scala.lang-python]
 For example, using Reactor:
 
 [.lang-typescript]
@@ -134,7 +134,7 @@ For example:
 
 snippet::io.micronaut.kafka.docs.consumer.reactive.ProductListener[tags=method, indent=0]
 
-[.lang-java.lang-kotlin.lang-groovy.lang-python]
+[.lang-java.lang-kotlin.lang-groovy.lang-scala.lang-python]
 --
 <1> The `@KafkaKey` annotation is used to indicate the key
 <2> A `Mono` is used to receive the message body

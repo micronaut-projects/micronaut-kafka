@@ -17,7 +17,7 @@ You can also do the same using Reactive programming:
 
 snippet::io.micronaut.kafka.docs.consumer.sendto.ProductListener[tags=reactive, indent=0]
 
-[.lang-java.lang-kotlin.lang-groovy.lang-python]
+[.lang-java.lang-kotlin.lang-groovy.lang-scala.lang-python]
 --
 <1> The topic subscribed to is `sendto-products`
 <2> The topic to send the result to is `product-quantities`
