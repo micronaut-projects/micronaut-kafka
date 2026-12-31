@@ -605,6 +605,23 @@ class RuntimeBootstrapServers implements ApplicationContextConfigurer {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.context.{ApplicationContextBuilder, ApplicationContextConfigurer}
+import io.micronaut.context.annotation.ContextConfigurer
+
+import java.util.Map as JMap
+
+@ContextConfigurer
+class RuntimeBootstrapServers extends ApplicationContextConfigurer {
+
+  override def configure(builder: ApplicationContextBuilder): Unit =
+    builder.properties(JMap.of("kafka.bootstrap.servers", resolveBootstrapServers()))
+
+  private def resolveBootstrapServers(): String = "localhost:9092"
+}</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>The <code>kafka.bootstrap.servers</code> value must be available before Kafka clients are initialized.</p>
 </div>
@@ -895,6 +912,22 @@ public interface ProductClient {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">ProductClient.java</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.{KafkaClient, KafkaKey, Topic}
+import io.micronaut.context.annotation.Requires
+
+@KafkaClient // <b class="conum">(1)</b>
+trait ProductClient {
+
+  @Topic(Array("my-products")) // <b class="conum">(2)</b>
+  def sendProduct(@KafkaKey brand: String, name: String): Unit // <b class="conum">(3)</b>
+
+  def sendProduct(@Topic topic: String, @KafkaKey brand: String, name: String): Unit // <b class="conum">(4)</b>
+}</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -912,6 +945,18 @@ public interface ProductClient {
 <tr>
 <td><i class="conum" data-value="4"></i><b>4</b></td>
 <td>It is also possible for the topic to be dynamic by making it a method argument</td>
+</tr>
+</table>
+</div>
+<div class="admonitionblock note multi-language-text lang-scala">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+The topics of <code>@Topic</code> and <code>@SendTo</code> are arrays, so Scala needs <code>Array(&#8230;&#8203;)</code> also for a single topic.
+</td>
 </tr>
 </table>
 </div>
@@ -951,8 +996,15 @@ client.send_product("Nike", "Blue Trainers")</code></pre>
 client.sendProduct("Nike", "Blue Trainers")</code></pre>
 </div>
 </div>
-<div class="paragraph lang-java lang-kotlin lang-groovy">
-<p>Note that since the <code>sendProduct</code> method returns <code>void</code> this means the method will send the <code>ProducerRecord</code> and block until the response is received. You can specify an executor and return either a <code>CompletableFuture</code> or <a href="https://www.reactive-streams.org/reactive-streams-1.0.3-javadoc/org/reactivestreams/Publisher.html">Publisher</a> to support non-blocking message delivery. When using <code>CompletableFuture</code>, a multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.</p>
+<div class="listingblock multi-language-sample">
+<div class="title">Using ProductClient</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">val client = applicationContext.getBean(classOf[ProductClient])
+client.sendProduct("Nike", "Blue Trainers")</code></pre>
+</div>
+</div>
+<div class="paragraph lang-java lang-kotlin lang-groovy lang-scala">
+<p>Note that since the <code>sendProduct</code> method returns <code>void</code> (<code>Unit</code> in Scala) this means the method will send the <code>ProducerRecord</code> and block until the response is received. You can specify an executor and return either a <code>CompletableFuture</code> or <a href="https://www.reactive-streams.org/reactive-streams-1.0.3-javadoc/org/reactivestreams/Publisher.html">Publisher</a> to support non-blocking message delivery. When using <code>CompletableFuture</code>, a multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.</p>
 </div>
 <div class="paragraph lang-python">
 <p>Note that since the <code>send_product</code> method returns <code>None</code> this means the method will send the <code>ProducerRecord</code> and block until the response is received. You can specify an executor and return either a <code>CompletableFuture</code> or <a href="https://www.reactive-streams.org/reactive-streams-1.0.3-javadoc/org/reactivestreams/Publisher.html">Publisher</a> to support non-blocking message delivery. When using <code>CompletableFuture</code>, a multi-threaded or per-task executor does not preserve invocation order between client method calls, so use a single-threaded executor if producer call ordering matters.</p>
@@ -1044,6 +1096,24 @@ class ProductListener {
     void receive(@KafkaKey String brand, String name) { // <b class="conum">(3)</b>
         log.info("Got Product - {} by {}", name, brand)
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">ProductListener.java</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.{KafkaKey, KafkaListener, OffsetReset, Topic}
+import io.micronaut.context.annotation.Requires
+import org.slf4j.LoggerFactory
+
+@KafkaListener(offsetReset = OffsetReset.EARLIEST) // <b class="conum">(1)</b>
+class ProductListener {
+
+  private val log = LoggerFactory.getLogger(classOf[ProductListener])
+
+  @Topic(Array("my-products")) // <b class="conum">(2)</b>
+  def receive(@KafkaKey brand: String, name: String): Unit = // <b class="conum">(3)</b>
+    log.info("Got Product - {} by {}", name, brand)
 }</code></pre>
 </div>
 </div>
@@ -1858,6 +1928,12 @@ url = "mock://documents-registry"</code></pre>
     void sendProduct(@KafkaKey String brand, String name)</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  @Topic(Array("my-products"))
+  def sendProduct(@KafkaKey brand: String, name: String): Unit</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>The method above will use the parameter <code>brand</code> as the key and the parameter <code>name</code> as the value.</p>
 </div>
@@ -1893,7 +1969,13 @@ url = "mock://documents-registry"</code></pre>
     void sendProduct(@KafkaKey String brand, String name, @MessageHeader('My-Header') String myHeader)</code></pre>
 </div>
 </div>
-<div class="paragraph lang-java lang-kotlin lang-groovy">
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  @Topic(Array("my-products"))
+  def sendProduct(@KafkaKey brand: String, name: String, @MessageHeader("My-Header") myHeader: String): Unit</code></pre>
+</div>
+</div>
+<div class="paragraph lang-java lang-kotlin lang-groovy lang-scala">
 <p>The example above will include the value of the <code>myHeader</code> argument as a header called <code>My-Header</code>.</p>
 </div>
 <div class="paragraph lang-python">
@@ -1954,6 +2036,19 @@ interface ProductClient {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Declaring @KafkaClient Headers</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.KafkaClient
+import io.micronaut.messaging.annotation.MessageHeader
+
+@KafkaClient(id = "product-client")
+@MessageHeader(name = "X-Token", value = "${my.application.token}")
+trait ProductClient {
+  // define client API
+}</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>The above example will send a header called <code>X-Token</code> with the value read from the setting <code>my.application.token</code> in <code>application.yml</code> (or the environnment variable <code>MY_APPLICATION_TOKEN</code>).</p>
 </div>
@@ -1993,6 +2088,13 @@ interface ProductClient {
     void sendBicycle(@KafkaKey String brand, String model, Collection&lt;Header&gt; headers)</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Collection&lt;Header&gt; Argument</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  @Topic(Array("my-bicycles"))
+  def sendBicycle(@KafkaKey brand: String, model: String, headers: java.util.Collection[Header]): Unit</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p><a href="https://javadoc.io/doc/org.apache.kafka/kafka-clients/latest/org/apache/kafka/common/header/Header.html">Kafka Header Javadocs</a></p>
 </div>
@@ -2024,6 +2126,13 @@ interface ProductClient {
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">    @Topic('my-bicycles')
     void sendBicycle(@KafkaKey String brand, String model, Headers headers)</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Headers Argument</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  @Topic(Array("my-bicycles"))
+  def sendBicycle(@KafkaKey brand: String, model: String, headers: Headers): Unit</code></pre>
 </div>
 </div>
 <div class="paragraph">
@@ -2170,6 +2279,13 @@ interface BookClient {</code></pre>
 interface BookClient {</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaClient(value = "product-client", executor = TaskExecutors.BLOCKING)
+trait BookClient {
+}</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>Note that an <code>executor</code> specified in the annotation will take precedent over that specified in the application configuration properties.</p>
 </div>
@@ -2202,6 +2318,12 @@ interface BookClient {</code></pre>
     Mono&lt;Book&gt; sendBook(@KafkaKey String author, Mono&lt;Book&gt; book);</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  @Topic(Array("my-books"))
+  def sendBook(@KafkaKey author: String, book: Mono[Book]): Mono[Book]</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>The implementation will return a <code>Mono</code> that when subscribed to will subscribe to the passed <code>Mono</code> and send the emitted item as a <code>ProducerRecord</code> emitting the item again if successful or an error otherwise.</p>
 </div>
@@ -2232,6 +2354,12 @@ interface BookClient {</code></pre>
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">    @Topic('my-books')
     Flux&lt;RecordMetadata&gt; sendBooks(@KafkaKey String author, Flux&lt;Book&gt; book);</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  @Topic(Array("my-books"))
+  def sendBooks(@KafkaKey author: String, book: Flux[Book]): Flux[RecordMetadata]</code></pre>
 </div>
 </div>
 <div class="paragraph">
@@ -2417,6 +2545,12 @@ servers = "localhost:9096"</code></pre>
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaClient('product-client')</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Using a Client ID</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaClient("product-client")</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>This serves 2 purposes. Firstly it sets the value of the <code>client.id</code> setting used to build the <code>Producer</code>. Secondly, it allows you to apply per producer configuration in <code>application.yml</code>:</p>
 </div>
@@ -2592,6 +2726,23 @@ interface ProductClient {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Configuring Producer Properties with @KafkaClient</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.KafkaClient
+import io.micronaut.context.annotation.{Property, Requires}
+import org.apache.kafka.clients.producer.ProducerConfig
+
+@KafkaClient(
+  id = "product-client",
+  acks = KafkaClient.Acknowledge.ALL,
+  properties = Array(new Property(name = ProducerConfig.RETRIES_CONFIG, value = "5"))
+)
+trait ProductClient {
+  // define client API
+}</code></pre>
+</div>
+</div>
 </div>
 <div class="sect2">
 <h3 id="_kafkaclient_and_serializers">@KafkaClient and Serializers</h3>
@@ -2751,6 +2902,28 @@ void sendList(List&lt;Book&gt; books)
 void sendBooks(Book...books)</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Sending Arrays and Lists</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("books"))
+def sendList(books: java.util.List[Book]): Unit
+
+@Topic(Array("books"))
+def sendBooks(books: Array[Book]): Unit</code></pre>
+</div>
+</div>
+<div class="admonitionblock note multi-language-text lang-scala">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+Declare a list that you send as a <code>java.util.List</code>. With <code>batch = true</code> a Scala <code>List</code> is not sent as one record for each item.
+</td>
+</tr>
+</table>
+</div>
 <div class="paragraph">
 <p>Instead of a sending a serialized array you may wish to instead send batches of <a href="https://kafka.apache.org/27/javadoc//org/apache/kafka/clients/producer/ProducerRecord.html">ProducerRecord</a> either synchronously or asynchronously.</p>
 </div>
@@ -2799,6 +2972,16 @@ interface BookClient {
     void sendList(List&lt;Book&gt; books)</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Sending <code>ProducerRecord</code> batches</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaClient(batch = true)
+trait BookClient:
+
+  @Topic(Array("books"))
+  def sendList(books: java.util.List[Book]): Unit</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>In the above case instead of sending a serialized array the client implementation will iterate over each item in the list and send a <code>ProducerRecord</code> for each. The previous example is blocking, however you can return a reactive type if desired:</p>
 </div>
@@ -2844,6 +3027,16 @@ interface BookClient {
     Flux&lt;RecordMetadata&gt; send(List&lt;Book&gt; books)</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Sending <code>ProducerRecord</code> batches Reactively</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaClient(batch = true)
+trait BookClient:
+
+  @Topic(Array("books"))
+  def send(books: java.util.List[Book]): Flux[RecordMetadata]</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>You can also use an unbound reactive type such as <code>Flux</code> as the source of your batch data:</p>
 </div>
@@ -2887,6 +3080,16 @@ interface BookClient {
 
     @Topic('books')
     Flux&lt;RecordMetadata&gt; send(Flux&lt;Book&gt; books)</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Sending <code>ProducerRecord</code> batches from a Flux</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaClient(batch = true)
+trait BookClient:
+
+  @Topic(Array("books"))
+  def send(books: Flux[Book]): Flux[RecordMetadata]</code></pre>
 </div>
 </div>
 
@@ -3004,6 +3207,24 @@ class BookSender {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Using a KafkaProducer directly</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.KafkaClient
+import io.micronaut.context.annotation.Requires
+import jakarta.inject.Singleton
+import org.apache.kafka.clients.producer.{Producer, ProducerRecord, RecordMetadata}
+
+import java.util.concurrent.Future
+
+@Singleton
+class BookSender(@KafkaClient("book-producer") kafkaProducer: Producer[String, Book]) { // <b class="conum">(1)</b>
+
+  def send(author: String, book: Book): Future[RecordMetadata] =
+    kafkaProducer.send(ProducerRecord("books", author, book)) // <b class="conum">(2)</b>
+}</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -3108,6 +3329,29 @@ fun testBookSender() {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Using a KafkaProducer directly</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+  @Test
+  def testBookSender(): Unit =
+    val config = Kafka.getProperties.asScala.toMap[String, AnyRef] ++ Map( // <b class="conum">(1)</b>
+      "kafka.enabled" -&gt; "true",
+      "spec.name" -&gt; "BookSenderTest"
+    )
+
+    Using.resource(ApplicationContext.run(config.asJava)) { ctx =&gt;
+      val bookSender = ctx.getBean(classOf[BookSender]) // <b class="conum">(2)</b>
+      val book = Book("The Stand")
+
+      val stephenKing = bookSender.send("Stephen King", book)
+
+      assertEquals("books", stephenKing.get.topic)
+    }</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -3169,6 +3413,15 @@ interface TransactionalClient {
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaClient(id = "my-client", transactionalId = "my-tx-id")
 interface TransactionalClient {
     // define client API
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Transactional Client</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaClient(id = "my-client", transactionalId = "my-tx-id")
+trait TransactionalClient {
+  // define client API
 }</code></pre>
 </div>
 </div>
@@ -3261,6 +3514,33 @@ class TransactionalProducer {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Alternative Kafka producer transactional code</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Singleton
+class TransactionalProducer(registry: TransactionalProducerRegistry) {
+
+  def send(message: String): Unit = synchronized {
+    val producer = registry.getTransactionalProducer(
+      "my-client", "my-tx-id", Argument.STRING, Argument.STRING) // <b class="conum">(1)</b>
+    try
+      producer.beginTransaction() // <b class="conum">(2)</b>
+      producer.send(ProducerRecord("messages", message))
+      producer.commitTransaction() // <b class="conum">(3)</b>
+    catch
+      case e: Exception =&gt;
+        retire(producer, e)
+        throw e
+  }
+
+  private def retire(producer: Producer[?, ?], failure: Exception): Unit =
+    try
+      try producer.close(Duration.ZERO) // <b class="conum">(4)</b>
+      finally registry.close(producer)
+    catch case closeFailure: Exception =&gt; failure.addSuppressed(closeFailure)
+}</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -3328,6 +3608,16 @@ interface RandomTransactionalIdClient {
 @KafkaClient(id = "my-client", transactionalId = 'my-tx-id-${random.uuid}')
 interface RandomTransactionalIdClient {
     // define client API
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Random transactional ID</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Prototype
+@KafkaClient(id = "my-client", transactionalId = "my-tx-id-${random.uuid}")
+trait RandomTransactionalIdClient {
+  // define client API
 }</code></pre>
 </div>
 </div>
@@ -3441,6 +3731,30 @@ abstract class AbstractKafkaTest extends Specification implements TestPropertyPr
         ["kafka.bootstrap.servers": kafkaContainer.getBootstrapServers()]
     }
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">package io.micronaut.kafka.docs
+
+import io.micronaut.kafka.docs.AbstractKafkaTest.MyKafka
+import io.micronaut.test.support.TestPropertyProvider
+import org.testcontainers.kafka.KafkaContainer
+
+import java.util.Map as JMap
+
+/**
+ * See [[https://www.testcontainers.org/test_framework_integration/manual_lifecycle_control/#singleton-containers Singleton containers]].
+ */
+abstract class AbstractKafkaTest extends TestPropertyProvider:
+
+  override def getProperties: JMap[String, String] =
+    if !MyKafka.isRunning then MyKafka.start()
+    JMap.of("kafka.bootstrap.servers", MyKafka.getBootstrapServers)
+
+object AbstractKafkaTest:
+
+  val MyKafka = KafkaContainer("apache/kafka:4.2.0")</code></pre>
 </div>
 </div>
 <div class="paragraph">
@@ -3612,6 +3926,51 @@ class MyTest extends AbstractKafkaTest {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">package io.micronaut.kafka.docs
+
+import io.micronaut.configuration.kafka.annotation.{KafkaClient, KafkaListener, OffsetReset, Topic}
+import io.micronaut.context.annotation.{Property, Requires}
+import io.micronaut.kafka.docs.MyTest.{MyConsumer, MyProducer}
+import io.micronaut.test.extensions.junit5.annotation.MicronautTest
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.{Test, TestInstance}
+
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+
+@Property(name = "spec.name", value = "MyTest")
+@MicronautTest
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class MyTest extends AbstractKafkaTest:
+
+  @Test
+  def testKafkaRunning(producer: MyProducer, consumer: MyConsumer): Unit =
+    val message = "hello"
+    producer.produce(message)
+    assertEquals(message, consumer.awaitMessage(15, TimeUnit.SECONDS))
+
+object MyTest:
+
+  @Requires(property = "spec.name", value = "MyTest")
+  @KafkaClient
+  trait MyProducer:
+    @Topic(Array("my-topic"))
+    def produce(message: String): Unit
+
+  @Requires(property = "spec.name", value = "MyTest")
+  @KafkaListener(offsetReset = OffsetReset.EARLIEST)
+  class MyConsumer:
+    private val consumedMessages = LinkedBlockingQueue[String]()
+
+    @Topic(Array("my-topic"))
+    def consume(message: String): Unit =
+      consumedMessages.offer(message)
+
+    def awaitMessage(timeout: Long, timeUnit: TimeUnit): String =
+      consumedMessages.poll(timeout, timeUnit)</code></pre>
+</div>
+</div>
 <div class="admonitionblock note lang-python">
 <table>
 <tr>
@@ -3740,6 +4099,12 @@ nThreads = 25</code></pre>
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaListener(groupId='myGroup', threads = 10)</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Scaling with Threads</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(groupId = "myGroup", threads = 10)</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>The above example will create 10 <a href="https://kafka.apache.org/27/javadoc//org/apache/kafka/clients/consumer/KafkaConsumer.html">KafkaConsumer</a> instances, each running in a unique thread and participating in the <code>myGroup</code> consumer group.</p>
 </div>
@@ -3780,6 +4145,12 @@ nThreads = 25</code></pre>
 <div class="title">Dynamically Configuring Threads</div>
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaListener(groupId = 'myGroup', threadsValue = '${my.thread.count}')</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Dynamically Configuring Threads</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(groupId = "myGroup", threadsValue = "${my.thread.count}")</code></pre>
 </div>
 </div>
 <div class="admonitionblock note">
@@ -3970,6 +4341,14 @@ void receiveMultiTopics(@KafkaKey String brand, String name) {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying Multiple Topics</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("fun-products", "awesome-products"))
+def receiveMultiTopics(@KafkaKey brand: String, name: String): Unit =
+  log.info("Got Product - {} by {}", name, brand)</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>You can also specify one or many regular expressions to listen for:</p>
 </div>
@@ -4006,6 +4385,14 @@ fun receivePatternTopics(@KafkaKey brand: String, name: String) {
 void receivePatternTopics(@KafkaKey String brand, String name) {
     log.info("Got Product - {} by {}", name, brand)
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Using regular expressions to match Topics</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(patterns = Array("products-\\w+"))
+def receivePatternTopics(@KafkaKey brand: String, name: String): Unit =
+  log.info("Got Product - {} by {}", name, brand)</code></pre>
 </div>
 </div>
 <div class="paragraph">
@@ -4072,6 +4459,31 @@ void receive(@KafkaKey String customerId, FavoriteEvent event) {
         // process the delete event for this customer
     }
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Consuming a common supertype</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  @Topic(Array("favorites-events"))
+  def receive(@KafkaKey customerId: String, event: FavoriteEvent): Unit =
+    event match
+      case FavoriteSaved(product) =&gt; log.info("{} saved {}", customerId, product)
+      case FavoriteDeleted(product) =&gt; log.info("{} deleted {}", customerId, product)
+
+// The "type" property of the JSON tells the events apart
+@Serdeable
+@JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
+@JsonSubTypes(Array(
+  new JsonSubTypes.Type(value = classOf[FavoriteSaved], name = "saved"),
+  new JsonSubTypes.Type(value = classOf[FavoriteDeleted], name = "deleted")
+))
+sealed trait FavoriteEvent
+
+@Serdeable
+case class FavoriteSaved(product: String) extends FavoriteEvent
+
+@Serdeable
+case class FavoriteDeleted(product: String) extends FavoriteEvent</code></pre>
 </div>
 </div>
 </div>
@@ -4228,6 +4640,19 @@ void receive(@KafkaKey String brand,  // <b class="conum">(1)</b>
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying Parameters for offset, topic etc.</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("awesome-products"))
+def receive(@KafkaKey brand: String, // <b class="conum">(1)</b>
+            product: Product, // <b class="conum">(2)</b>
+            offset: Long, // <b class="conum">(3)</b>
+            partition: Int, // <b class="conum">(4)</b>
+            topic: String, // <b class="conum">(5)</b>
+            timestamp: Long): Unit = // <b class="conum">(6)</b>
+  log.info("Got Product - {} by {}", product.name, brand)</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -4310,6 +4735,16 @@ public void receive(ConsumerRecord&lt;String, Product&gt; record) { // <b class=
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying Parameters for offset, topic etc.</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("awesome-products"))
+def receive(record: ConsumerRecord[String, Product]): Unit = // <b class="conum">(1)</b>
+  val product = record.value // <b class="conum">(2)</b>
+  val brand = record.key // <b class="conum">(3)</b>
+  log.info("Got Product - {} by {}", product.name, brand)</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -4389,6 +4824,17 @@ Mono&lt;Product&gt; receive(@KafkaKey String brand,  // <b class="conum">(1)</b>
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Using Reactive Types</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("reactive-products"))
+def receive(@KafkaKey brand: String, // <b class="conum">(1)</b>
+            productPublisher: Mono[Product]): Mono[Product] = // <b class="conum">(2)</b>
+  productPublisher.doOnSuccess { product =&gt;
+    log.info("Got Product - {} by {}", product.name, brand) // <b class="conum">(3)</b>
+  }</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -4461,6 +4907,17 @@ Mono&lt;Product&gt; receiveBlocking(@KafkaKey String brand, Mono&lt;Product&gt; 
             log.info("Got Product - {} by {}", product.name, brand)
     )
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Blocking with Reactive Consumers</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Blocking
+@Topic(Array("reactive-products"))
+def receiveBlocking(@KafkaKey brand: String, productPublisher: Mono[Product]): Mono[Product] =
+  productPublisher.doOnSuccess { product =&gt;
+    log.info("Got Product - {} by {}", product.name, brand)
+  }</code></pre>
 </div>
 </div>
 </div>
@@ -4564,6 +5021,19 @@ static class ProductMetadata {
 </div>
 </div>
 <div class="listingblock multi-language-sample">
+<div class="title">Declaring a Kafka-scoped bean</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.{KafkaListener, KafkaScope, OffsetReset, Topic}
+
+import java.util.UUID
+
+@KafkaScope
+class ProductMetadata {
+  val correlationId: String = UUID.randomUUID().toString
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
 <div class="title">Injecting the scoped bean into a listener</div>
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-java hljs" data-lang="java">@KafkaListener(offsetReset = OffsetReset.EARLIEST)
@@ -4640,6 +5110,23 @@ class ProductListener {
     void receive(String product) {
         println "Received ${product} with correlation ${productMetadata.correlationId}"
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Injecting the scoped bean into a listener</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(offsetReset = OffsetReset.EARLIEST)
+class ProductListener(productMetadata: ProductMetadata) {
+
+  @Topic(Array("products"))
+  def receive(product: String): Unit =
+    println(s"Received $product with correlation ${productMetadata.correlationId}")
+}
+
+@KafkaScope
+class ProductMetadata {
+  val correlationId: String = UUID.randomUUID().toString
 }</code></pre>
 </div>
 </div>
@@ -4726,6 +5213,12 @@ class ProductListener {
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaListener('myGroup')</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying a Consumer Group</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener("myGroup")</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>or</p>
 </div>
@@ -4751,6 +5244,12 @@ class ProductListener {
 <div class="title">Specifying a Consumer Group alternative</div>
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaListener(groupId = 'myGroup')</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying a Consumer Group alternative</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(groupId = "myGroup")</code></pre>
 </div>
 </div>
 <div class="paragraph">
@@ -4813,6 +5312,12 @@ If <code>groupId</code> is not specified, Micronaut uses <code>id</code> as the 
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaListener(groupId = 'myGroup', uniqueGroupId = true)</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Unique group IDs</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(groupId = "myGroup", uniqueGroupId = true)</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>For more information, see for example <a href="https://kafka.apache.org/intro#intro_consumers" class="bare">https://kafka.apache.org/intro#intro_consumers</a></p>
 </div>
@@ -4838,6 +5343,11 @@ If <code>groupId</code> is not specified, Micronaut uses <code>id</code> as the 
 <div class="listingblock multi-language-sample">
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@KafkaListener(groupId = 'myGroup', uniqueGroupId = true, uniqueGroupIdDeleteOnShutdown = true)</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(groupId = "myGroup", uniqueGroupId = true, uniqueGroupIdDeleteOnShutdown = true)</code></pre>
 </div>
 </div>
 </div>
@@ -5091,6 +5601,24 @@ import org.apache.kafka.clients.consumer.ConsumerRecord
         properties = @Property(name = ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, value = '10000')
 )
 class ProductListener {</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Configuring Consumer Properties with @KafkaListener</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.{KafkaKey, KafkaListener, Topic}
+import io.micronaut.context.annotation.{Property, Requires}
+import io.micronaut.kafka.docs.Product
+import org.apache.kafka.clients.consumer.{ConsumerConfig, ConsumerRecord}
+import org.slf4j.LoggerFactory
+
+@KafkaListener(
+  groupId = "products",
+  pollTimeout = "500ms",
+  properties = Array(new Property(name = ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, value = "10000"))
+)
+class ProductListener {
+}</code></pre>
 </div>
 </div>
 </div>
@@ -5365,6 +5893,21 @@ class ProductListener {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Committing offsets with <code>ack()</code></div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(offsetReset = EARLIEST, offsetStrategy = DISABLED) // <b class="conum">(1)</b>
+class ProductListener {
+
+  @Topic(Array("awesome-products"))
+  def receive(product: Product, acknowledgement: Acknowledgement): Unit = // <b class="conum">(2)</b>
+
+    // process product record
+
+    acknowledgement.ack() // <b class="conum">(3)</b>
+}</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -5499,6 +6042,34 @@ class ProductListener {
                 new OffsetAndMetadata(offset + 1, 'my metadata')
         ))
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Committing offsets with the <code>KafkaConsumer</code> API</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.OffsetReset.EARLIEST
+import io.micronaut.configuration.kafka.annotation.OffsetStrategy.DISABLED
+import io.micronaut.configuration.kafka.annotation.{KafkaListener, Topic}
+import io.micronaut.context.annotation.Requires
+import io.micronaut.kafka.docs.Product
+import org.apache.kafka.clients.consumer.{Consumer, OffsetAndMetadata}
+import org.apache.kafka.common.TopicPartition
+
+import scala.jdk.CollectionConverters.*
+
+@KafkaListener(offsetReset = EARLIEST, offsetStrategy = DISABLED) // <b class="conum">(1)</b>
+class ProductListener {
+
+  @Topic(Array("awesome-products"))
+  def receive(product: Product, offset: Long, partition: Int, topic: String, kafkaConsumer: Consumer[?, ?]): Unit = // <b class="conum">(2)</b>
+
+    // process product record
+
+    // commit offsets
+    kafkaConsumer.commitSync(Map( // <b class="conum">(3)</b>
+      TopicPartition(topic, partition) -&gt; OffsetAndMetadata(offset + 1, "my metadata")
+    ).asJava)
 }</code></pre>
 </div>
 </div>
@@ -5700,6 +6271,42 @@ class ProductListener implements ConsumerSeekAware { // <b class="conum">(1)</b>
         partitions.collect { KafkaSeekOperation.seek(it, 1) }.each(seeker.&amp;perform)
     }
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Manually seeking offsets with the <code>ConsumerSeekAware</code> API</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">package io.micronaut.kafka.docs.seek.aware
+
+import io.micronaut.configuration.kafka.ConsumerSeekAware
+import io.micronaut.configuration.kafka.annotation.{KafkaListener, Topic}
+import io.micronaut.configuration.kafka.seek.{KafkaSeekOperation, KafkaSeeker}
+import io.micronaut.context.annotation.Requires
+import io.micronaut.kafka.docs.Product
+import org.apache.kafka.common.TopicPartition
+
+import java.util.Collection as JCollection
+import java.util.concurrent.CopyOnWriteArrayList
+import scala.jdk.CollectionConverters.*
+
+@KafkaListener
+@Requires(property = "spec.name", value = "ConsumerSeekAwareTest")
+class ProductListener(config: ProductListenerConfiguration) extends ConsumerSeekAware: // <b class="conum">(1)</b>
+
+  val processed: CopyOnWriteArrayList[Product] = CopyOnWriteArrayList()
+
+  @Topic(Array("wonderful-products"))
+  def receive(product: Product): Unit =
+    processed.add(product)
+
+  override def onPartitionsRevoked(partitions: JCollection[TopicPartition]): Unit = // <b class="conum">(2)</b>
+    // save offsets here
+    ()
+
+  override def onPartitionsAssigned(partitions: JCollection[TopicPartition], seeker: KafkaSeeker): Unit = // <b class="conum">(3)</b>
+    // seek to offset here
+    for partition &lt;- partitions.asScala do
+      seeker.perform(KafkaSeekOperation.seek(partition, 1))</code></pre>
 </div>
 </div>
 <div class="colist arabic">
@@ -5916,6 +6523,49 @@ class ProductListener implements ConsumerRebalanceListener, ConsumerAware {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Manually seeking offsets with the <code>KafkaConsumer</code> API</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">package io.micronaut.kafka.docs.seek.rebalance
+
+import io.micronaut.configuration.kafka.ConsumerAware
+import io.micronaut.configuration.kafka.annotation.{KafkaListener, OffsetReset, Topic}
+import io.micronaut.context.annotation.Requires
+import io.micronaut.kafka.docs.Product
+import org.apache.kafka.clients.consumer.{Consumer, ConsumerRebalanceListener}
+import org.apache.kafka.common.TopicPartition
+
+import java.util.Collection as JCollection
+import java.util.concurrent.CopyOnWriteArrayList
+import scala.compiletime.uninitialized
+import scala.jdk.CollectionConverters.*
+
+@KafkaListener(offsetReset = OffsetReset.EARLIEST)
+@Requires(property = "spec.name", value = "ConsumerRebalanceListenerTest")
+class ProductListener(config: ProductListenerConfiguration)
+  extends ConsumerRebalanceListener, ConsumerAware[Any, Any]:
+
+  val processed: CopyOnWriteArrayList[Product] = CopyOnWriteArrayList()
+
+  private var consumer: Consumer[Any, Any] = uninitialized
+
+  override def setKafkaConsumer(consumer: Consumer[Any, Any]): Unit = // <b class="conum">(1)</b>
+    this.consumer = consumer
+
+  @Topic(Array("fantastic-products"))
+  def receive(product: Product): Unit =
+    processed.add(product)
+
+  override def onPartitionsRevoked(partitions: JCollection[TopicPartition]): Unit = // <b class="conum">(2)</b>
+    // save offsets here
+    ()
+
+  override def onPartitionsAssigned(partitions: JCollection[TopicPartition]): Unit = // <b class="conum">(3)</b>
+    // seek to offset here
+    for partition &lt;- partitions.asScala do
+      consumer.seek(partition, 1)</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -6084,6 +6734,33 @@ class ProductListener {
         ops.defer(KafkaSeekOperation.seekToEnd(new TopicPartition("amazing-products", 0))); // <b class="conum">(2)</b>
     }
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">package io.micronaut.kafka.docs.seek.ops
+
+import io.micronaut.configuration.kafka.annotation.{KafkaListener, OffsetReset, Topic}
+import io.micronaut.configuration.kafka.seek.{KafkaSeekOperation, KafkaSeekOperations}
+import io.micronaut.context.annotation.{Property, Requires}
+import io.micronaut.kafka.docs.Product
+import org.apache.kafka.common.TopicPartition
+
+import java.util.concurrent.CopyOnWriteArrayList
+
+@KafkaListener(
+  offsetReset = OffsetReset.EARLIEST,
+  properties = Array(new Property(name = "max.poll.records", value = "1"))
+)
+@Requires(property = "spec.name", value = "KafkaSeekOperationsTest")
+class ProductListener(config: ProductListenerConfiguration):
+
+  val processed: CopyOnWriteArrayList[Product] = CopyOnWriteArrayList()
+
+  @Topic(Array("amazing-products"))
+  def receive(product: Product, ops: KafkaSeekOperations): Unit = // <b class="conum">(1)</b>
+    processed.add(product)
+    ops.defer(KafkaSeekOperation.seekToEnd(TopicPartition("amazing-products", 0))) // <b class="conum">(2)</b></code></pre>
 </div>
 </div>
 <div class="colist arabic">
@@ -6262,6 +6939,30 @@ void receiveList(List&lt;Book&gt; books) { // <b class="conum">(2)</b>
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Receiving a Batch of Records</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.{KafkaListener, Topic}
+import io.micronaut.context.annotation.Requires
+import org.slf4j.LoggerFactory
+import reactor.core.publisher.Flux
+
+import java.util.List as JList
+import scala.jdk.CollectionConverters.*
+
+@KafkaListener(batch = true) // <b class="conum">(1)</b>
+class BookListener {
+
+  private val log = LoggerFactory.getLogger(classOf[BookListener])
+
+@Topic(Array("all-the-books"))
+def receiveList(books: JList[Book]): Unit = // <b class="conum">(2)</b>
+  for book &lt;- books.asScala do
+    log.info("Got Book = {}", book.title) // <b class="conum">(3)</b>
+
+}</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -6275,6 +6976,18 @@ void receiveList(List&lt;Book&gt; books) { // <b class="conum">(2)</b>
 <tr>
 <td><i class="conum" data-value="3"></i><b>3</b></td>
 <td>The method processes the entire batch</td>
+</tr>
+</table>
+</div>
+<div class="admonitionblock note multi-language-text lang-scala">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+Declare the batch as a <code>java.util.List</code>, an array or a reactive type. A Scala <code>List</code> is not supported here. The examples import <code>java.util.List</code> as <code>JList</code>.
+</td>
 </tr>
 </table>
 </div>
@@ -6339,6 +7052,20 @@ void receive(List&lt;Book&gt; books, Acknowledgement acknowledgement) { // <b cl
 
     acknowledgement.ack() // <b class="conum">(3)</b>
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Committing a Batch of Offsets Manually with ack()</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import java.util.List as JList
+
+  @KafkaListener(offsetReset = EARLIEST, offsetStrategy = DISABLED, batch = true) // <b class="conum">(1)</b>
+  @Topic(Array("all-the-books"))
+  def receive(books: JList[Book], acknowledgement: Acknowledgement): Unit = // <b class="conum">(2)</b>
+
+    // process the books
+
+    acknowledgement.ack() // <b class="conum">(3)</b></code></pre>
 </div>
 </div>
 <div class="colist arabic">
@@ -6460,6 +7187,30 @@ void receive(List&lt;ConsumerRecord&lt;String, Book&gt;&gt; records, Consumer ka
         ))
     }
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Committing Offsets Manually with Batch</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import java.util.List as JList
+import scala.jdk.CollectionConverters.*
+
+  @KafkaListener(offsetReset = EARLIEST, offsetStrategy = DISABLED, batch = true) // <b class="conum">(1)</b>
+  @Topic(Array("all-the-books"))
+  def receive(records: JList[ConsumerRecord[String, Book]], kafkaConsumer: Consumer[?, ?]): Unit = // <b class="conum">(2)</b>
+    for record &lt;- records.asScala do // <b class="conum">(3)</b>
+
+      // process the book
+      val book = record.value
+
+      // commit offsets
+      val topic = record.topic
+      val partition = record.partition
+      val offset = record.offset // <b class="conum">(4)</b>
+
+      kafkaConsumer.commitSync(Map( // <b class="conum">(5)</b>
+        TopicPartition(topic, partition) -&gt; OffsetAndMetadata(offset + 1, "my metadata")
+      ).asJava)</code></pre>
 </div>
 </div>
 <div class="colist arabic">
@@ -6599,6 +7350,29 @@ void receiveConsumerRecords(ConsumerRecords&lt;String, Book&gt; consumerRecords,
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Commit only once for each partition</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import scala.jdk.CollectionConverters.*
+
+  @KafkaListener(offsetReset = EARLIEST, offsetStrategy = DISABLED, batch = true) // <b class="conum">(1)</b>
+  @Topic(Array("all-the-books"))
+  def receiveConsumerRecords(consumerRecords: ConsumerRecords[String, Book], kafkaConsumer: Consumer[?, ?]): Unit = // <b class="conum">(2)</b>
+    for partition &lt;- consumerRecords.partitions.asScala do // <b class="conum">(3)</b>
+      var offset = Long.MinValue
+      // process partition records
+      for record &lt;- consumerRecords.records(partition).asScala do // <b class="conum">(4)</b>
+        // process the book
+        val book = record.value
+        // keep last offset
+        offset = record.offset // <b class="conum">(5)</b>
+
+      // commit partition offset
+      kafkaConsumer.commitSync(Map( // <b class="conum">(6)</b>
+        partition -&gt; OffsetAndMetadata(offset + 1, "my metadata")
+      ).asJava)</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -6682,6 +7456,14 @@ Flux&lt;Book&gt; receiveFlux(Flux&lt;Book&gt; books) {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Reactive Processing of Batch Records</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("all-the-books"))
+def receiveFlux(books: Flux[Book]): Flux[Book] =
+  books.doOnNext(book =&gt; log.info("Got Book = {}", book.title))</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>Remember that as with non batch processing, the reactive type will be subscribed to on a different thread and offsets will be committed automatically likely prior to the point when the reactive type is subscribed to.</p>
 </div>
@@ -6747,6 +7529,16 @@ int receive(@KafkaKey String brand, Product product) {
     log.info("Got Product - {} by {}", product.name, brand)
     product.quantity // <b class="conum">(3)</b>
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Forwarding with @SendTo</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("sendto-products")) // <b class="conum">(1)</b>
+@SendTo(Array("product-quantities")) // <b class="conum">(2)</b>
+def receive(@KafkaKey brand: String, product: Product): Int =
+  log.info("Got Product - {} by {}", product.name, brand)
+  product.quantity // <b class="conum">(3)</b></code></pre>
 </div>
 </div>
 <div class="colist arabic">
@@ -6820,6 +7612,18 @@ Mono&lt;Integer&gt; receiveProduct(@KafkaKey String brand, Mono&lt;Product&gt; p
         product.quantity // <b class="conum">(3)</b>
     })
 }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Forwarding Reactively with @SendTo</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Topic(Array("sendto-products")) // <b class="conum">(1)</b>
+@SendTo(Array("product-quantities")) // <b class="conum">(2)</b>
+def receiveProduct(@KafkaKey brand: String, productSingle: Mono[Product]): Mono[Int] =
+  productSingle.map { product =&gt;
+    log.info("Got Product - {} by {}", product.name, brand)
+    product.quantity // <b class="conum">(3)</b>
+  }</code></pre>
 </div>
 </div>
 <div class="colist arabic">
@@ -6933,6 +7737,31 @@ class WordCounter {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Transactional consumer-producer</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import scala.jdk.CollectionConverters.*
+
+@KafkaListener(
+  offsetReset = OffsetReset.EARLIEST,
+  producerClientId = "word-counter-producer", // <b class="conum">(1)</b>
+  producerTransactionalId = "tx-word-counter-id", // <b class="conum">(2)</b>
+  offsetStrategy = OffsetStrategy.SEND_TO_TRANSACTION, // <b class="conum">(3)</b>
+  isolation = IsolationLevel.READ_COMMITTED // <b class="conum">(4)</b>
+)
+class WordCounter {
+
+  @Topic(Array("tx-incoming-strings"))
+  @SendTo(Array("my-words-count"))
+  def wordsCounter(string: String): java.util.List[KafkaMessage[Array[Byte], Int]] =
+    string.split("\\s+").toList
+      .groupMapReduce(identity)(_ =&gt; 1)(_ + _)
+      .map((word, count) =&gt; KafkaMessage.Builder.withBody[Array[Byte], Int](count).key(word.getBytes).build())
+      .toList
+      .asJava
+}</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -7017,6 +7846,19 @@ class WordCounter {
             retryDelay = '50ms',
             retryCount = 3
     )
+)</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying an error strategy</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(
+  value = "myGroup",
+  errorStrategy = new ErrorStrategy(
+    value = ErrorStrategyValue.RETRY_ON_ERROR,
+    retryDelay = "50ms",
+    retryCount = 3
+  )
 )</code></pre>
 </div>
 </div>
@@ -7166,6 +8008,18 @@ When using retry error strategies in combination with reactive consumer methods,
 )</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Dynamically Configuring Retries</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(
+  value = "myGroup",
+  errorStrategy = new ErrorStrategy(
+    value = ErrorStrategyValue.RETRY_ON_ERROR,
+    retryCountValue = "${my.retry.count}"
+  )
+)</code></pre>
+</div>
+</div>
 <div class="admonitionblock note">
 <table>
 <tr>
@@ -7236,6 +8090,20 @@ When using retry error strategies in combination with reactive consumer methods,
             retryCount = 3,
             exceptionTypes = [ MyException, MySecondException ]
     )
+)</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying exceptions to retry</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(
+  value = "myGroup",
+  errorStrategy = new ErrorStrategy(
+    value = ErrorStrategyValue.RETRY_ON_ERROR,
+    retryDelay = "50ms",
+    retryCount = 3,
+    exceptionTypes = Array(classOf[MyException], classOf[MySecondException])
+  )
 )</code></pre>
 </div>
 </div>
@@ -7333,6 +8201,23 @@ class ConditionalRetryListener implements ConditionalRetryBehaviourHandler {
     // ...</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Specifying conditional retry behaviour on the listener</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(
+  value = "myGroup",
+  errorStrategy = new ErrorStrategy(
+    value = ErrorStrategyValue.RETRY_CONDITIONALLY_ON_ERROR
+  )
+)
+class ConditionalRetryListener extends ConditionalRetryBehaviourHandler:
+
+  override def conditionalRetryBehaviour(exception: KafkaListenerException): ConditionalRetryBehaviour =
+    if shouldRetry(exception) then ConditionalRetryBehaviour.RETRY else ConditionalRetryBehaviour.SKIP
+
+  // ...</code></pre>
+</div>
+</div>
 <div class="paragraph">
 <p>When a <a href="../api/io/micronaut/configuration/kafka/annotation/KafkaListener.html">@KafkaListener</a> does not implement <a href="../api/io/micronaut/configuration/kafka/retry/ConditionalRetryBehaviourHandler.html">@ConditionalRetryBehaviourHandler</a>, the <a href="../api/io/micronaut/configuration/kafka/exceptions/DefaultConditionalRetryBehaviourHandler.html">@DefaultConditionalRetryBehaviourHandler</a> will be used and all messages that failed processing will be retried.</p>
 </div>
@@ -7399,6 +8284,17 @@ interface RetryTopicProductClient {
 
     @Topic('products')
     void sendProduct(String product)
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">A client that publishes to the source topic</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaClient("product-client")
+trait RetryTopicProductClient {
+
+  @Topic(Array("products"))
+  def sendProduct(product: String): Unit
 }</code></pre>
 </div>
 </div>
@@ -7493,6 +8389,28 @@ class RetryTopicProductListener {
 </div>
 </div>
 <div class="listingblock multi-language-sample">
+<div class="title">A listener that processes the source topic and derived retry topics</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener(
+  value = "product-retry-group",
+  errorStrategy = new ErrorStrategy(
+    value = ErrorStrategyValue.RETRY_TOPIC_ON_ERROR,
+    retryTopicSuffixes = Array("-retry-5s", "-retry-30s"),
+    retryTopicDelays = Array("5s", "30s"),
+    dlq = "products-dlt"
+  )
+)
+class RetryTopicProductListener {
+
+  @Topic(Array("products"))
+  def receive(product: String, headers: MessageHeaders): Unit =
+    val retryAttempt = headers.get("micronaut-kafka-retry-attempt", classOf[String]).orElse("initial")
+    val sourceTopic = headers.get("micronaut-kafka-original-topic", classOf[String]).orElse("products")
+    println(s"Processing $product from $sourceTopic (attempt=$retryAttempt)")
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
 <div class="title">A listener for the dead letter topic</div>
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-java hljs" data-lang="java">@KafkaListener("product-retry-dlt-group")
@@ -7543,6 +8461,19 @@ class RetryTopicProductDltListener {
         String originalTopic = headers.get('micronaut-kafka-original-topic', String).orElse('unknown')
         System.out.printf('Routing %s from %s to the dead letter topic%n', product, originalTopic)
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">A listener for the dead letter topic</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@KafkaListener("product-retry-dlt-group")
+class RetryTopicProductDltListener {
+
+  @Topic(Array("products-dlt"))
+  def receive(product: String, headers: MessageHeaders): Unit =
+    val originalTopic = headers.get("micronaut-kafka-original-topic", classOf[String]).orElse("unknown")
+    println(s"Routing $product from $originalTopic to the dead letter topic")
 }</code></pre>
 </div>
 </div>
@@ -7964,6 +8895,28 @@ class MyTopicFactory {
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Creating New Kafka Topics with Options</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.context.annotation.{Bean, Factory, Requires}
+import org.apache.kafka.clients.admin.{AdminClient, CreateTopicsOptions, NewTopic}
+
+@Requires(bean = classOf[AdminClient])
+@Factory
+class MyTopicFactory {
+
+  @Bean
+  def options(): CreateTopicsOptions =
+    CreateTopicsOptions().timeoutMs(5000).retryOnQuotaViolation(false)
+
+  @Bean
+  def topic1(): NewTopic = NewTopic("my-new-topic-1", 1, 1.toShort)
+
+  @Bean
+  def topic2(): NewTopic = NewTopic("my-new-topic-2", 2, 1.toShort)
+}</code></pre>
+</div>
+</div>
 <div class="admonitionblock note">
 <table>
 <tr>
@@ -8008,6 +8961,13 @@ Creating topics is not a transactional operation, so it may succeed for some top
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">    boolean areNewTopicsDone(KafkaNewTopics newTopics) {
         newTopics.result.all().done
     }</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Checking if Topic Creation is Done</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">  def areNewTopicsDone(newTopics: KafkaNewTopics): Boolean =
+    newTopics.getResult.all().isDone</code></pre>
 </div>
 </div>
 
@@ -8134,6 +9094,23 @@ class MessageClientFallback implements MessageClient { // <b class="conum">(3)</
     void send(String message) {
         throw new UnsupportedOperationException() // <b class="conum">(4)</b>
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Creating Replacement KafkaClient Implementations</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.context.annotation.{Replaces, Requires}
+import io.micronaut.core.util.StringUtils
+import jakarta.inject.Singleton
+
+@Requires(property = "kafka.enabled", notEquals = StringUtils.TRUE, defaultValue = StringUtils.TRUE) // <b class="conum">(1)</b>
+@Replaces(classOf[MessageClient]) // <b class="conum">(2)</b>
+@Singleton
+class MessageClientFallback extends MessageClient { // <b class="conum">(3)</b>
+
+  override def send(message: String): Unit =
+    throw UnsupportedOperationException() // <b class="conum">(4)</b>
 }</code></pre>
 </div>
 </div>
@@ -8495,6 +9472,52 @@ class WordCountStream {
     }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="title">Kafka Streams Word Count</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.streams.ConfiguredStreamBuilder
+import io.micronaut.context.annotation.{Factory, Requires}
+import jakarta.inject.{Named, Singleton}
+import org.apache.kafka.clients.consumer.ConsumerConfig
+import org.apache.kafka.common.serialization.Serdes
+import org.apache.kafka.common.utils.Bytes
+import org.apache.kafka.streams.StreamsConfig
+import org.apache.kafka.streams.kstream.{Grouped, KStream, Materialized, Produced}
+import org.apache.kafka.streams.state.KeyValueStore
+
+import java.lang.Long as JLong
+import scala.jdk.CollectionConverters.*
+
+@Factory
+class WordCountStream:
+
+  @Singleton
+  @Named("word-count")
+  def wordCountStream(builder: ConfiguredStreamBuilder): KStream[String, String] = // <b class="conum">(1)</b>
+    // set default serdes
+    val props = builder.getConfiguration
+    props.put(StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG, classOf[Serdes.StringSerde].getName)
+    props.put(StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG, classOf[Serdes.StringSerde].getName)
+    props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest")
+    props.put(StreamsConfig.COMMIT_INTERVAL_MS_CONFIG, "500")
+
+    val source = builder.stream[String, String]("streams-plaintext-input") // <b class="conum">(2)</b>
+
+    val groupedByWord = source
+      .flatMapValues[String](value =&gt; value.toLowerCase.split("\\W+").toList.asJava)
+      .groupBy((_, word) =&gt; word, Grouped.`with`(Serdes.String, Serdes.String))
+      // Store the result in a store for lookup later
+      .count(Materialized.as[String, JLong, KeyValueStore[Bytes, Array[Byte]]]("word-count-store-scala")) // <b class="conum">(3)</b>
+
+    groupedByWord
+      // convert to stream
+      .toStream
+      // send to output using specific serdes
+      .to("streams-wordcount-output", Produced.`with`(Serdes.String, Serdes.Long)) // <b class="conum">(4)</b>
+
+    source</code></pre>
+</div>
+</div>
 <div class="colist arabic">
 <table>
 <tr>
@@ -8587,6 +9610,20 @@ interface WordCountClient {
 
     @Topic("streams-plaintext-input")
     void publishSentence(String sentence)
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Defining a Kafka Client</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.{KafkaClient, Topic}
+import io.micronaut.context.annotation.Requires
+
+@KafkaClient
+trait WordCountClient {
+
+  @Topic(Array("streams-plaintext-input"))
+  def publishSentence(sentence: String): Unit
 }</code></pre>
 </div>
 </div>
@@ -8716,6 +9753,30 @@ class WordCountListener {
     Map&lt;String, Long&gt; getWordCounts() {
         Collections.unmodifiableMap(wordCounts)
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Defining a Kafka Listener</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.annotation.OffsetReset.EARLIEST
+import io.micronaut.configuration.kafka.annotation.{KafkaKey, KafkaListener, Topic}
+import io.micronaut.context.annotation.Requires
+
+import scala.collection.concurrent.TrieMap
+
+@KafkaListener(offsetReset = EARLIEST, groupId = "WordCountListener")
+class WordCountListener {
+
+  private val counts = TrieMap[String, Long]()
+
+  @Topic(Array("streams-wordcount-output"))
+  def count(@KafkaKey word: String, count: Long): Unit =
+    counts.put(word, count)
+
+  def getCount(word: String): Long = counts.getOrElse(word, 0L)
+
+  def wordCounts: Map[String, Long] = counts.toMap
 }</code></pre>
 </div>
 </div>
@@ -9157,6 +10218,14 @@ KStream&lt;String, String&gt; myOtherKStream(@Named('my-other-stream') Configure
 }</code></pre>
 </div>
 </div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Singleton
+@Named("my-other-stream")
+def myOtherKStream(@Named("my-other-stream") builder: ConfiguredStreamBuilder): KStream[String, String] =
+  builder.stream("my-other-stream")</code></pre>
+</div>
+</div>
 <div class="admonitionblock note">
 <table>
 <tr>
@@ -9199,6 +10268,14 @@ fun myStream(@Named("my-stream") builder: ConfiguredStreamBuilder): KStream&lt;S
 <pre class="highlightjs highlight"><code class="language-groovy hljs" data-lang="groovy">@Singleton
 @Named('my-stream')
 KStream&lt;String, String&gt; myStream(@Named('my-stream') ConfiguredStreamBuilder builder) {</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="title">Kafka Streams Word Count</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">@Singleton
+@Named("my-stream")
+def myStream(@Named("my-stream") builder: ConfiguredStreamBuilder): KStream[String, String] =</code></pre>
 </div>
 </div>
 <div class="paragraph">
@@ -9531,6 +10608,56 @@ class InteractiveQueryServiceExample {
         return queryableStore.map(kvReadOnlyKeyValueStore -&gt;
                 kvReadOnlyKeyValueStore.get(name)).orElse(null);
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.streams.InteractiveQueryService
+import io.micronaut.context.annotation.Requires
+import jakarta.inject.Singleton
+import org.apache.kafka.streams.state.{QueryableStoreTypes, ReadOnlyKeyValueStore}
+
+import scala.jdk.OptionConverters.*
+
+/**
+ * Example service that uses the InteractiveQueryService in a reusable way.  This is only intended as an example.
+ */
+@Singleton
+class InteractiveQueryServiceExample(interactiveQueryService: InteractiveQueryService) {
+
+  /**
+   * Method to get the word state store and word count from the store using the interactive query service.
+   *
+   * @param stateStore the name of the state store ie "foo-store"
+   * @param word       the key to get, in this case the word as the stream and ktable have been grouped by word
+   * @return the count of the word in the store
+   */
+  def getWordCount(stateStore: String, word: String): Long =
+    getGenericKeyValue[String, java.lang.Long](stateStore, word).fold(0L)(_.longValue)
+
+  /**
+   * Method to get byte array from a state store using the interactive query service.
+   *
+   * @param stateStore the name of the state store ie "bar-store"
+   * @param blobName   the key to get, in this case the name of the blob
+   * @return the bytes stored in the state store, if there are any
+   */
+  def getBytes(stateStore: String, blobName: String): Option[Array[Byte]] =
+    getGenericKeyValue[String, Array[Byte]](stateStore, blobName)
+
+  /**
+   * Method to get value V by key K.
+   *
+   * @param stateStore the name of the state store ie "baz-store"
+   * @param name       the key to get
+   * @return the value of type V stored in the state store, if there is one
+   */
+  def getGenericKeyValue[K, V](stateStore: String, name: K): Option[V] =
+    interactiveQueryService
+      .getQueryableStore[ReadOnlyKeyValueStore[K, V]](stateStore, QueryableStoreTypes.keyValueStore[K, V]())
+      .toScala
+      .flatMap(store =&gt; Option(store.get(name)))
 }</code></pre>
 </div>
 </div>
@@ -9868,6 +10995,33 @@ class MyStreamsUncaughtExceptionHandler
         }
         return StreamThreadExceptionResponse.SHUTDOWN_APPLICATION
     }
+}</code></pre>
+</div>
+</div>
+<div class="listingblock multi-language-sample">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-scala hljs" data-lang="scala">import io.micronaut.configuration.kafka.streams.event.BeforeKafkaStreamStart
+import io.micronaut.context.annotation.Requires
+import io.micronaut.context.event.ApplicationEventListener
+import jakarta.inject.Singleton
+import org.apache.kafka.streams.errors.StreamsUncaughtExceptionHandler
+import org.apache.kafka.streams.errors.StreamsUncaughtExceptionHandler.StreamThreadExceptionResponse
+
+@Singleton
+class MyStreamsUncaughtExceptionHandler
+  extends ApplicationEventListener[BeforeKafkaStreamStart], StreamsUncaughtExceptionHandler {
+
+  @volatile var dangerAvoided = false
+
+  override def onApplicationEvent(event: BeforeKafkaStreamStart): Unit =
+    event.getKafkaStreams.setUncaughtExceptionHandler(this)
+
+  override def handle(exception: Throwable): StreamThreadExceptionResponse =
+    exception.getCause match
+      case _: MyException =&gt;
+        dangerAvoided = true
+        StreamThreadExceptionResponse.REPLACE_THREAD
+      case _ =&gt; StreamThreadExceptionResponse.SHUTDOWN_APPLICATION
 }</code></pre>
 </div>
 </div>
