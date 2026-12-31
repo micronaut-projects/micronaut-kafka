@@ -19,6 +19,7 @@ import org.awaitility.Awaitility;
 import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.Callback;
+import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
@@ -29,8 +30,12 @@ import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.InvalidPidMappingException;
+import org.apache.kafka.common.errors.TransactionAbortedException;
 import org.apache.kafka.common.metrics.KafkaMetric;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -39,8 +44,10 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -93,7 +100,7 @@ class RecoveringTransactionalProducerTest {
 
         assertEquals(1, first.beginTransactionCount);
         assertEquals(1, first.initTransactionsCount);
-        assertEquals(List.of(Duration.ZERO), first.closeTimeouts);
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
         assertEquals(1, second.initTransactionsCount);
         assertEquals(1, second.beginTransactionCount);
     }
@@ -123,7 +130,7 @@ class RecoveringTransactionalProducerTest {
         assertEquals(1, second.sendRecords.size());
         assertEquals(1, second.beginTransactionCount);
         assertEquals(1, second.commitTransactionCount);
-        assertEquals(List.of(Duration.ZERO), first.closeTimeouts);
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
     }
 
     @Test
@@ -147,7 +154,7 @@ class RecoveringTransactionalProducerTest {
         assertEquals(1, second.sendOffsetsToTransactionCount);
         assertEquals(1, second.commitTransactionCount);
         assertEquals(1, second.sendRecords.size());
-        assertEquals(List.of(Duration.ZERO), first.closeTimeouts);
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
     }
 
     @Test
@@ -213,6 +220,292 @@ class RecoveringTransactionalProducerTest {
         assertTrue(callbackException.get().getMessage().contains("recovery failed"));
     }
 
+    @Test
+    void closesTheProducerWhenItsInitializationFails() {
+        KafkaException failure = new KafkaException("init failed");
+        StubProducer first = new StubProducer().failInit(failure).failClose(new KafkaException("close failed"));
+        StubProducer second = new StubProducer();
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(supplier(first, second), "tx");
+
+        assertSame(failure, assertThrows(KafkaException.class, recoveringProducer::initTransactions));
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
+
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        assertEquals(1, first.initTransactionsCount);
+        assertEquals(0, first.beginTransactionCount);
+        assertEquals(1, second.beginTransactionCount);
+        assertEquals(List.of(), second.closeTimeouts);
+    }
+
+    @Test
+    void closesBothProducersWhenAReplacementFailsToInitialize() {
+        KafkaException failure = new KafkaException("init failed");
+        StubProducer first = new StubProducer().enqueueBeginException(new InvalidPidMappingException("expired"));
+        StubProducer second = new StubProducer().failInit(failure);
+        StubProducer third = new StubProducer();
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(supplier(first, second, third), "tx");
+        recoveringProducer.initTransactions();
+
+        assertSame(failure, assertThrows(KafkaException.class, recoveringProducer::beginTransaction));
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
+        assertEquals(List.of(Duration.ZERO), second.closeTimeouts);
+
+        recoveringProducer.beginTransaction();
+        assertEquals(1, third.initTransactionsCount);
+        assertEquals(1, third.beginTransactionCount);
+        assertEquals(List.of(), third.closeTimeouts);
+    }
+
+    @Test
+    void canAbortAndStartAgainWhenAReplacementFailsDuringACommit() {
+        KafkaException failure = new KafkaException("init failed");
+        StubProducer first = new StubProducer().enqueueCommitException(new InvalidPidMappingException("expired"));
+        StubProducer second = new StubProducer().failInit(failure);
+        StubProducer third = new StubProducer();
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(supplier(first, second, third), "tx");
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        recoveringProducer.send(RECORD);
+
+        assertSame(failure, assertThrows(KafkaException.class, recoveringProducer::commitTransaction));
+        recoveringProducer.abortTransaction();
+        assertEquals(0, third.initTransactionsCount);
+
+        recoveringProducer.beginTransaction();
+        recoveringProducer.send(RECORD);
+        recoveringProducer.commitTransaction();
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
+        assertEquals(List.of(Duration.ZERO), second.closeTimeouts);
+        assertEquals(1, third.sendRecords.size());
+        assertEquals(1, third.commitTransactionCount);
+        assertEquals(0, third.abortTransactionCount);
+    }
+
+    @Test
+    void canAbortAndStartAgainWhenAReplacementFailsDuringASend() {
+        KafkaException failure = new KafkaException("init failed");
+        StubProducer first = new StubProducer().enqueueSend(SendBehavior.callbackFailure(new InvalidPidMappingException("expired")));
+        StubProducer second = new StubProducer().failInit(failure);
+        StubProducer third = new StubProducer();
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(supplier(first, second, third), "tx");
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        Future<RecordMetadata> future = recoveringProducer.send(RECORD);
+
+        assertSame(failure, assertThrows(ExecutionException.class, future::get).getCause());
+        recoveringProducer.abortTransaction();
+        assertEquals(0, third.initTransactionsCount);
+
+        recoveringProducer.beginTransaction();
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
+        assertEquals(List.of(Duration.ZERO), second.closeTimeouts);
+        assertEquals(1, third.beginTransactionCount);
+    }
+
+    @Test
+    void abortsALostTransactionWhenAnotherProducerWasCreatedInTheMeantime() {
+        KafkaException failure = new KafkaException("init failed");
+        StubProducer first = new StubProducer().enqueueCommitException(new InvalidPidMappingException("expired"));
+        StubProducer second = new StubProducer().failInit(failure);
+        StubProducer third = new StubProducer();
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(supplier(first, second, third), "tx");
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        assertSame(failure, assertThrows(KafkaException.class, recoveringProducer::commitTransaction));
+
+        recoveringProducer.metrics();
+        assertEquals(1, third.initTransactionsCount);
+        recoveringProducer.abortTransaction();
+        assertEquals(0, third.abortTransactionCount);
+
+        recoveringProducer.beginTransaction();
+        recoveringProducer.abortTransaction();
+        assertEquals(1, third.abortTransactionCount);
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void failsAllSendsWhenAReplacementFailsWithSendsPending() {
+        KafkaException failure = new KafkaException("init failed");
+        MockProducer<String, String> first = producerWithPendingSends();
+        Deque<Producer<String, String>> producers = new ArrayDeque<>(List.of(first, new StubProducer().failInit(failure)));
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(producers::removeFirst, "tx");
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        Future<RecordMetadata> expired = recoveringProducer.send(RECORD);
+        Future<RecordMetadata> pending = recoveringProducer.send(RECORD);
+
+        first.errorNext(new InvalidPidMappingException("expired"));
+
+        assertSame(failure, assertThrows(ExecutionException.class, expired::get).getCause());
+        assertThrows(ExecutionException.class, pending::get);
+        Awaitility.await().until(first::closed);
+    }
+
+    @Test
+    void anAbortAfterRepeatedInitializationFailuresDoesNotCreateAProducer() {
+        KafkaException failure = new KafkaException("init failed again");
+        StubProducer first = new StubProducer().enqueueBeginException(new InvalidPidMappingException("expired"));
+        StubProducer second = new StubProducer().failInit(new KafkaException("init failed"));
+        StubProducer third = new StubProducer().failInit(failure);
+        StubProducer fourth = new StubProducer();
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(supplier(first, second, third, fourth), "tx");
+        recoveringProducer.initTransactions();
+        assertThrows(KafkaException.class, recoveringProducer::beginTransaction);
+        recoveringProducer.abortTransaction();
+
+        // As a client does it, which reports the failure of the abort if that fails too
+        KafkaException reported = assertThrows(KafkaException.class, () -> {
+            try {
+                recoveringProducer.beginTransaction();
+            } catch (KafkaException e) {
+                recoveringProducer.abortTransaction();
+                throw e;
+            }
+        });
+
+        assertSame(failure, reported);
+        assertEquals(0, fourth.initTransactionsCount);
+        assertEquals(0, fourth.abortTransactionCount);
+
+        recoveringProducer.beginTransaction();
+        recoveringProducer.abortTransaction();
+        assertEquals(1, fourth.beginTransactionCount);
+        assertEquals(1, fourth.abortTransactionCount);
+
+        recoveringProducer.close();
+        assertThrows(IllegalStateException.class, recoveringProducer::abortTransaction);
+    }
+
+    @Test
+    void aCallbackThatAbortsTheReplayedTransactionFailsTheSendsThatFollow() throws Exception {
+        MockProducer<String, String> first = producerWithPendingSends();
+        KafkaException failure = new KafkaException("send failed");
+        StubProducer second = new StubProducer().enqueueSend(SendBehavior.throwing(failure));
+        Deque<Producer<String, String>> producers = new ArrayDeque<>(List.of(first, second));
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(producers::removeFirst, "tx");
+        CompletableFuture<Exception> callbackException = new CompletableFuture<>();
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        Future<RecordMetadata> aborting = recoveringProducer.send(RECORD, (metadata, exception) -> recoveringProducer.abortTransaction());
+        Future<RecordMetadata> following = recoveringProducer.send(RECORD, (metadata, exception) -> callbackException.complete(exception));
+
+        first.errorNext(new InvalidPidMappingException("expired"));
+
+        assertSame(failure, assertThrows(ExecutionException.class, () -> aborting.get(10, TimeUnit.SECONDS)).getCause());
+        assertInstanceOf(TransactionAbortedException.class,
+            assertThrows(ExecutionException.class, () -> following.get(10, TimeUnit.SECONDS)).getCause());
+        assertInstanceOf(TransactionAbortedException.class, callbackException.get(10, TimeUnit.SECONDS));
+        // The replay has ended once the monitor is free
+        recoveringProducer.metrics();
+        assertEquals(1, second.sendRecords.size());
+        assertEquals(1, second.abortTransactionCount);
+
+        recoveringProducer.beginTransaction();
+        assertNotNull(recoveringProducer.send(RECORD).get(10, TimeUnit.SECONDS));
+        recoveringProducer.commitTransaction();
+        assertEquals(1, second.commitTransactionCount);
+    }
+
+    @Test
+    void theCallbacksOfAnAbortDuringTheReplayRunWithoutTheMonitor() throws Exception {
+        MockProducer<String, String> first = producerWithPendingSends();
+        StubProducer second = new StubProducer().enqueueSend(SendBehavior.throwing(new KafkaException("send failed")));
+        Deque<Producer<String, String>> producers = new ArrayDeque<>(List.of(first, second));
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(producers::removeFirst, "tx");
+        CompletableFuture<Object> metrics = new CompletableFuture<>();
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        recoveringProducer.send(RECORD, (metadata, exception) -> recoveringProducer.abortTransaction());
+        recoveringProducer.send(RECORD, (metadata, exception) -> {
+            try {
+                metrics.complete(CompletableFuture.supplyAsync(recoveringProducer::metrics).get(5, TimeUnit.SECONDS));
+            } catch (Exception e) {
+                metrics.completeExceptionally(e);
+            }
+        });
+
+        first.errorNext(new InvalidPidMappingException("expired"));
+
+        assertSame(second.metrics, metrics.get(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void aCallbackThatAbortsTheReplayedTransactionFailsTheSendsThatWereAccepted() throws Exception {
+        MockProducer<String, String> first = producerWithPendingSends();
+        KafkaException failure = new KafkaException("send failed");
+        StubProducer second = new StubProducer().enqueueSend(SendBehavior.pending()).enqueueSend(SendBehavior.throwing(failure));
+        Deque<Producer<String, String>> producers = new ArrayDeque<>(List.of(first, second));
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(producers::removeFirst, "tx");
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        CompletableFuture<Exception> callbackException = new CompletableFuture<>();
+        // A callback that fails must not prevent the others from running
+        Future<RecordMetadata> accepted = recoveringProducer.send(RECORD, (metadata, exception) -> {
+            throw new IllegalStateException("callback failed");
+        });
+        Future<RecordMetadata> aborting = recoveringProducer.send(RECORD, (metadata, exception) -> recoveringProducer.abortTransaction());
+        recoveringProducer.send(RECORD, (metadata, exception) -> callbackException.complete(exception));
+
+        first.errorNext(new InvalidPidMappingException("expired"));
+
+        assertSame(failure, assertThrows(ExecutionException.class, () -> aborting.get(10, TimeUnit.SECONDS)).getCause());
+        assertInstanceOf(TransactionAbortedException.class,
+            assertThrows(ExecutionException.class, () -> accepted.get(10, TimeUnit.SECONDS)).getCause());
+        assertInstanceOf(TransactionAbortedException.class, callbackException.get(10, TimeUnit.SECONDS));
+        assertEquals(1, second.abortTransactionCount);
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void replaysAllSendsWhenAProducerIsReplacedWithSendsPending() throws Exception {
+        MockProducer<String, String> first = producerWithPendingSends();
+        StubProducer second = new StubProducer().enqueueSend(SendBehavior.success()).enqueueSend(SendBehavior.success());
+        Deque<Producer<String, String>> producers = new ArrayDeque<>(List.of(first, second));
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(producers::removeFirst, "tx");
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        Future<RecordMetadata> expired = recoveringProducer.send(RECORD);
+        Future<RecordMetadata> pending = recoveringProducer.send(RECORD);
+
+        first.errorNext(new InvalidPidMappingException("expired"));
+
+        assertNotNull(expired.get());
+        assertNotNull(pending.get());
+        assertEquals(2, second.sendRecords.size());
+        Awaitility.await().until(first::closed);
+    }
+
+    /**
+     * The close of a Kafka producer waits for its sender thread, which fails the sends that are still pending.
+     */
+    private static MockProducer<String, String> producerWithPendingSends() {
+        return new MockProducer<>(false, null, new StringSerializer(), new StringSerializer()) {
+            @Override
+            public void close(Duration timeout) {
+                CompletableFuture.runAsync(() -> {
+                    boolean pending = true;
+                    while (pending) {
+                        pending = errorNext(new KafkaException("closed"));
+                    }
+                }).join();
+                super.close(timeout);
+            }
+        };
+    }
+
     private static java.util.function.Supplier<Producer<String, String>> supplier(StubProducer... producers) {
         Deque<StubProducer> deque = new ArrayDeque<>(List.of(producers));
         return deque::removeFirst;
@@ -224,11 +517,13 @@ class RecoveringTransactionalProducerTest {
         private final Deque<RuntimeException> commitExceptions = new ArrayDeque<>();
         private final Deque<SendBehavior> sendBehaviors = new ArrayDeque<>();
         private final List<ProducerRecord<String, String>> sendRecords = new ArrayList<>();
-        private final List<Duration> closeTimeouts = new ArrayList<>();
+        private final List<Duration> closeTimeouts = new CopyOnWriteArrayList<>();
         private final List<PartitionInfo> partitions = List.of(new PartitionInfo("topic", 0, null, null, null));
         private final Map<MetricName, Metric> metrics = Map.of();
         private final Uuid clientInstanceId = Uuid.randomUuid();
 
+        private @Nullable RuntimeException initException;
+        private @Nullable RuntimeException closeException;
         private int initTransactionsCount;
         private int beginTransactionCount;
         private int sendOffsetsToTransactionCount;
@@ -237,6 +532,16 @@ class RecoveringTransactionalProducerTest {
         private int flushCount;
         private int registerMetricCount;
         private int unregisterMetricCount;
+
+        private StubProducer failInit(RuntimeException exception) {
+            initException = exception;
+            return this;
+        }
+
+        private StubProducer failClose(RuntimeException exception) {
+            closeException = exception;
+            return this;
+        }
 
         private StubProducer enqueueBeginException(RuntimeException exception) {
             beginExceptions.add(exception);
@@ -261,6 +566,9 @@ class RecoveringTransactionalProducerTest {
         @Override
         public void initTransactions() {
             initTransactionsCount++;
+            if (initException != null) {
+                throw initException;
+            }
         }
 
         @Override
@@ -316,6 +624,7 @@ class RecoveringTransactionalProducerTest {
                 case CALLBACK_FAILURE -> failWithCallback(callback, behavior.callbackException);
                 case THROW -> throw behavior.runtimeException;
                 case CHECKED_FAILURE -> completeExceptionally(callback, new Exception("checked failure"));
+                case PENDING -> new CompletableFuture<>();
             };
         }
 
@@ -347,6 +656,9 @@ class RecoveringTransactionalProducerTest {
         @Override
         public void close(Duration timeout) {
             closeTimeouts.add(timeout);
+            if (closeException != null) {
+                throw closeException;
+            }
         }
 
         private Future<RecordMetadata> complete(ProducerRecord<String, String> record, Callback callback) {
@@ -403,11 +715,16 @@ class RecoveringTransactionalProducerTest {
             return new SendBehavior(Kind.CHECKED_FAILURE, null, null);
         }
 
+        private static SendBehavior pending() {
+            return new SendBehavior(Kind.PENDING, null, null);
+        }
+
         private enum Kind {
             SUCCESS,
             CALLBACK_FAILURE,
             THROW,
-            CHECKED_FAILURE
+            CHECKED_FAILURE,
+            PENDING
         }
     }
 }
