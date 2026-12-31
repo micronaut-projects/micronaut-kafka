@@ -88,7 +88,6 @@ final class ConsumerInfo {
     private final Map<ExecutableMethod<Object, ?>, Optional<Argument<?>>> seekArgCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, Optional<Argument<?>>> ackArgCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, List<String>> sendToTopicsCache = new ConcurrentHashMap<>();
-    private final Map<ExecutableMethod<Object, ?>, Boolean> returnsOneKafkaMessageCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, Boolean> returnsManyKafkaMessagesCache = new ConcurrentHashMap<>();
     private final Map<ExecutableMethod<Object, ?>, List<ConsumerRecordInterceptor<?, ?>>> consumerRecordInterceptorsByMethod;
 
@@ -267,21 +266,20 @@ final class ConsumerInfo {
         );
     }
 
-    boolean returnsOneKafkaMessage(String topic) {
-        return returnsOneKafkaMessageCache.computeIfAbsent(methodForTopic(topic), executableMethod -> {
-            var returnType = executableMethod.getReturnType();
-            return returnType.getType().isAssignableFrom(KafkaMessage.class) ||
-                (returnType.isAsyncOrReactive() && returnType.getFirstTypeVariable()
-                    .map(t -> t.getType().isAssignableFrom(KafkaMessage.class))
-                    .orElse(false));
-        });
-    }
-
+    /**
+     * @param topic The topic
+     * @return Whether the listener returns several messages, or a stage that completes with them
+     */
     boolean returnsManyKafkaMessages(String topic) {
         return returnsManyKafkaMessagesCache.computeIfAbsent(methodForTopic(topic), executableMethod -> {
-            var returnType = executableMethod.getReturnType();
-            return Iterable.class.isAssignableFrom(returnType.getType()) &&
-                returnType.getFirstTypeVariable().map(t -> t.getType().isAssignableFrom(KafkaMessage.class)).orElse(false);
+            final Argument<?> resultType = ListenerResultType.of(executableMethod.getReturnType());
+            if (!Iterable.class.isAssignableFrom(resultType.getType())) {
+                return false;
+            }
+            final Class<?> elementType = ListenerResultType.elementOf(resultType).getType();
+            // a class that says nothing of messages is sent as it is, but Iterable<Object> can be of messages
+            return elementType == KafkaMessage.class ||
+                resultType.getFirstTypeVariable().isPresent() && elementType.isAssignableFrom(KafkaMessage.class);
         });
     }
 

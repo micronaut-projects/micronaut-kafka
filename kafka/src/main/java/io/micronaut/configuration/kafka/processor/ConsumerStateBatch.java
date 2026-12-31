@@ -117,7 +117,7 @@ final class ConsumerStateBatch extends ConsumerState {
             boundArguments.put(lastArgument, null);
         }
         final ExecutableBinder<ConsumerRecords<?, ?>> batchBinder = new DefaultExecutableBinder<>(boundArguments);
-        final Object result = batchBinder.bind(method, kafkaConsumerProcessor.getBatchBinderRegistry(), interceptedTopicRecords).invoke(consumerBean);
+        final Object result = ListenerResults.await(batchBinder.bind(method, kafkaConsumerProcessor.getBatchBinderRegistry(), interceptedTopicRecords).invoke(consumerBean));
         handleResult(normalizeResult(result), originalTopicRecords, interceptedTopicRecords, topic);
     }
 

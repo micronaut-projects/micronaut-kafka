@@ -114,6 +114,14 @@ snippet::io.micronaut.kafka.docs.consumer.config.ProductListener[tags=consumeRec
 <2> The `value()` method is used to retrieve the value
 <3> The `key()` method is used to retrieve the key
 
+== Asynchronous Methods
+
+A listener method can return a `CompletionStage`, such as a `CompletableFuture`. It is waited for on the thread of the `poll` loop, as if the method blocked: the next record is handled once the stage is complete, and the offset strategy commits as it does after a method that returns. What the stage completes with is the result of the method, and a stage that fails is handled as an exception that the method throws, by the error strategy too. The same goes for batch listeners and for methods with `@SendTo`.
+
+With `OffsetStrategy.SEND_TO_TRANSACTION` the first record that is forwarded commits the offsets of all records of its poll, also of those whose stages have not begun.
+
+The consumer doesn't poll while it waits. The records of one poll are handled one after the other, so all their stages together have to be complete within `max.poll.interval.ms`, not only each of them. Lower `max.poll.records` if they can take longer. To go on without waiting, return `void`.
+
 == Receiving and returning Reactive Types
 
 In addition to common Java types and POJOs you can also define listener methods that receive a Reactive type such as a rx:Single[] or a Reactor `Mono`.
