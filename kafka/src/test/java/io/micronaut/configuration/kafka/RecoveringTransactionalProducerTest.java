@@ -39,6 +39,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
@@ -61,6 +62,7 @@ class RecoveringTransactionalProducerTest {
             new RecoveringTransactionalProducer<>(() -> producer, "tx");
 
         recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
         Future<RecordMetadata> future = recoveringProducer.send(RECORD);
 
         assertNotNull(assertDoesNotThrow(() -> future.get()));
@@ -93,7 +95,7 @@ class RecoveringTransactionalProducerTest {
 
         assertEquals(1, first.beginTransactionCount);
         assertEquals(1, first.initTransactionsCount);
-        assertEquals(List.of(Duration.ZERO), first.closeTimeouts);
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
         assertEquals(1, second.initTransactionsCount);
         assertEquals(1, second.beginTransactionCount);
     }
@@ -123,7 +125,7 @@ class RecoveringTransactionalProducerTest {
         assertEquals(1, second.sendRecords.size());
         assertEquals(1, second.beginTransactionCount);
         assertEquals(1, second.commitTransactionCount);
-        assertEquals(List.of(Duration.ZERO), first.closeTimeouts);
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
     }
 
     @Test
@@ -147,7 +149,7 @@ class RecoveringTransactionalProducerTest {
         assertEquals(1, second.sendOffsetsToTransactionCount);
         assertEquals(1, second.commitTransactionCount);
         assertEquals(1, second.sendRecords.size());
-        assertEquals(List.of(Duration.ZERO), first.closeTimeouts);
+        Awaitility.await().untilAsserted(() -> assertEquals(List.of(Duration.ZERO), first.closeTimeouts));
     }
 
     @Test
@@ -224,7 +226,7 @@ class RecoveringTransactionalProducerTest {
         private final Deque<RuntimeException> commitExceptions = new ArrayDeque<>();
         private final Deque<SendBehavior> sendBehaviors = new ArrayDeque<>();
         private final List<ProducerRecord<String, String>> sendRecords = new ArrayList<>();
-        private final List<Duration> closeTimeouts = new ArrayList<>();
+        private final List<Duration> closeTimeouts = new CopyOnWriteArrayList<>();
         private final List<PartitionInfo> partitions = List.of(new PartitionInfo("topic", 0, null, null, null));
         private final Map<MetricName, Metric> metrics = Map.of();
         private final Uuid clientInstanceId = Uuid.randomUuid();
