@@ -144,7 +144,13 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
                 }
             }
         } finally {
-            runCallbacks(failedCallbacks);
+            if (!failedCallbacks.isEmpty() && Thread.holdsLock(this)) {
+                // The callback of another send aborts, and its caller holds the monitor, which these may wait for
+                List<FailedCallback> callbacks = failedCallbacks;
+                Thread.ofVirtual().name("kafka-transactional-callbacks").start(() -> runCallbacks(callbacks));
+            } else {
+                runCallbacks(failedCallbacks);
+            }
         }
     }
 
@@ -315,7 +321,7 @@ public final class RecoveringTransactionalProducer<K, V> implements Producer<K, 
      * Ends the transaction and completes its sends that have no result yet.
      *
      * @param exception The failure
-     * @return The callbacks, which the caller runs once it has released the monitor
+     * @return The callbacks, which the caller runs without the monitor
      */
     private List<FailedCallback> failTransaction(RuntimeException exception) {
         // First, because the completion of a send may run code that uses this producer

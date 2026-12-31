@@ -417,7 +417,31 @@ class RecoveringTransactionalProducerTest {
     }
 
     @Test
-    void aCallbackThatAbortsTheReplayedTransactionFailsTheSendsThatWereAccepted() {
+    void theCallbacksOfAnAbortDuringTheReplayRunWithoutTheMonitor() throws Exception {
+        MockProducer<String, String> first = producerWithPendingSends();
+        StubProducer second = new StubProducer().enqueueSend(SendBehavior.throwing(new KafkaException("send failed")));
+        Deque<Producer<String, String>> producers = new ArrayDeque<>(List.of(first, second));
+        RecoveringTransactionalProducer<String, String> recoveringProducer =
+            new RecoveringTransactionalProducer<>(producers::removeFirst, "tx");
+        CompletableFuture<Object> metrics = new CompletableFuture<>();
+        recoveringProducer.initTransactions();
+        recoveringProducer.beginTransaction();
+        recoveringProducer.send(RECORD, (metadata, exception) -> recoveringProducer.abortTransaction());
+        recoveringProducer.send(RECORD, (metadata, exception) -> {
+            try {
+                metrics.complete(CompletableFuture.supplyAsync(recoveringProducer::metrics).get(5, TimeUnit.SECONDS));
+            } catch (Exception e) {
+                metrics.completeExceptionally(e);
+            }
+        });
+
+        first.errorNext(new InvalidPidMappingException("expired"));
+
+        assertSame(second.metrics, metrics.get(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void aCallbackThatAbortsTheReplayedTransactionFailsTheSendsThatWereAccepted() throws Exception {
         MockProducer<String, String> first = producerWithPendingSends();
         KafkaException failure = new KafkaException("send failed");
         StubProducer second = new StubProducer().enqueueSend(SendBehavior.pending()).enqueueSend(SendBehavior.throwing(failure));
@@ -426,17 +450,20 @@ class RecoveringTransactionalProducerTest {
             new RecoveringTransactionalProducer<>(producers::removeFirst, "tx");
         recoveringProducer.initTransactions();
         recoveringProducer.beginTransaction();
+        CompletableFuture<Exception> callbackException = new CompletableFuture<>();
         // A callback that fails must not prevent the others from running
         Future<RecordMetadata> accepted = recoveringProducer.send(RECORD, (metadata, exception) -> {
             throw new IllegalStateException("callback failed");
         });
         Future<RecordMetadata> aborting = recoveringProducer.send(RECORD, (metadata, exception) -> recoveringProducer.abortTransaction());
+        recoveringProducer.send(RECORD, (metadata, exception) -> callbackException.complete(exception));
 
         first.errorNext(new InvalidPidMappingException("expired"));
 
         assertSame(failure, assertThrows(ExecutionException.class, () -> aborting.get(10, TimeUnit.SECONDS)).getCause());
         assertInstanceOf(TransactionAbortedException.class,
             assertThrows(ExecutionException.class, () -> accepted.get(10, TimeUnit.SECONDS)).getCause());
+        assertInstanceOf(TransactionAbortedException.class, callbackException.get(10, TimeUnit.SECONDS));
         assertEquals(1, second.abortTransactionCount);
     }
 
