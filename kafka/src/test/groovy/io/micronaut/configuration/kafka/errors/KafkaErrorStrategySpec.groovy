@@ -16,9 +16,13 @@ import io.micronaut.context.annotation.Requires
 import io.micronaut.context.annotation.Value
 import io.micronaut.core.annotation.Blocking
 import io.micronaut.messaging.MessageHeaders
+import org.apache.kafka.clients.admin.AdminClient
+import org.apache.kafka.clients.admin.AdminClientConfig
+import org.apache.kafka.clients.admin.NewTopic
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.config.TopicConfig
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import reactor.core.publisher.Mono
@@ -39,6 +43,8 @@ import static io.micronaut.configuration.kafka.annotation.ErrorStrategyValue.RET
 import static io.micronaut.configuration.kafka.annotation.ErrorStrategyValue.RETRY_ON_ERROR
 import static io.micronaut.configuration.kafka.annotation.OffsetReset.EARLIEST
 import static io.micronaut.configuration.kafka.annotation.OffsetStrategy.SYNC
+import static io.micronaut.configuration.kafka.annotation.OffsetStrategy.SYNC_PER_RECORD
+import static java.util.concurrent.TimeUnit.SECONDS
 
 class KafkaErrorStrategySpec extends AbstractEmbeddedServerSpec {
 
@@ -468,6 +474,40 @@ class KafkaErrorStrategySpec extends AbstractEmbeddedServerSpec {
         }
     }
 
+    void "test when the broker rejects a DLQ publish the record is redelivered without advancing the committed offset"() {
+        given:
+        def admin = AdminClient.create([(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG): bootstrapServers])
+        def source = new NewTopic("errors-dlq-publish-failure", 1, (short) 1)
+        def dlq = new NewTopic("errors-dlq-publish-failure-dlq", 1, (short) 1)
+            .configs([(TopicConfig.MAX_MESSAGE_BYTES_CONFIG): "200"])
+        admin.createTopics([source, dlq]).all().get(10, SECONDS)
+        def partition = new TopicPartition(source.name(), 0)
+        def committedOffset = {
+            admin.listConsumerGroupOffsets("errors-dlq-publish-failure").partitionsToOffsetAndMetadata()
+                .get(10, SECONDS)[partition]?.offset()
+        }
+        def client = context.getBean(DlqPublishFailureClient)
+        def listener = context.getBean(DlqPublishFailureConsumer)
+        client.sendMessage("before")
+        conditions.eventually {
+            assert committedOffset() == 1L
+        }
+
+        when:
+        client.sendMessage("fail-" + "x".repeat(512))
+        client.sendMessage("after")
+
+        then:
+        conditions.eventually {
+            assert listener.offsets.count(1L) >= 2
+            assert !listener.offsets.contains(2L)
+            assert committedOffset() == 1L
+        }
+
+        cleanup:
+        admin?.close()
+    }
+
     @Requires(property = 'spec.name', value = 'KafkaErrorStrategySpec')
     @KafkaListener(offsetReset = EARLIEST, offsetStrategy = SYNC, errorStrategy = @ErrorStrategy(value = RESUME_AT_NEXT_RECORD))
     static class ResumeAtNextRecordErrorCausingConsumer {
@@ -500,6 +540,33 @@ class KafkaErrorStrategySpec extends AbstractEmbeddedServerSpec {
                 throw new RuntimeException("Won't handle first")
             }
         }
+    }
+
+    @Requires(property = 'spec.name', value = 'KafkaErrorStrategySpec')
+    @KafkaListener(
+        groupId = "errors-dlq-publish-failure",
+        offsetReset = EARLIEST,
+        offsetStrategy = SYNC_PER_RECORD,
+        errorStrategy = @ErrorStrategy(value = LOG_AND_RESUME_AT_NEXT_RECORD, dlq = "errors-dlq-publish-failure-dlq"),
+        properties = @Property(name = ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, value = "false")
+    )
+    static class DlqPublishFailureConsumer {
+        final List<Long> offsets = new CopyOnWriteArrayList<>()
+
+        @Topic("errors-dlq-publish-failure")
+        void handleMessage(ConsumerRecord<String, String> record) {
+            offsets << record.offset()
+            if (record.value().startsWith("fail-")) {
+                throw new IllegalStateException("Still failing")
+            }
+        }
+    }
+
+    @Requires(property = 'spec.name', value = 'KafkaErrorStrategySpec')
+    @KafkaClient
+    static interface DlqPublishFailureClient {
+        @Topic("errors-dlq-publish-failure")
+        void sendMessage(String message)
     }
 
     @Requires(property = 'spec.name', value = 'KafkaErrorStrategySpec')

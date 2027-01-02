@@ -285,9 +285,7 @@ final class ConsumerStateSingle extends ConsumerState {
                     failProcessingObservation(consumerRecord, e);
                     return false;
                 }
-                final TopicPartition topicPartition = getTopicPartition(consumerRecord);
-                kafkaConsumer.seek(topicPartition, consumerRecord.offset());
-                delayRetry(retryTopicPublishRetryDelay(), Collections.singleton(topicPartition));
+                retryAfterPublishFailure(consumerRecord);
                 return true;
             }
         }
@@ -305,11 +303,35 @@ final class ConsumerStateSingle extends ConsumerState {
                 return true;
             }
         }
-        // Skip the failing record
+        boolean published;
+        try {
+            published = publishToDlq(e, consumerRecords, consumerRecord);
+        } catch (RuntimeException dlqError) {
+            LOG.error(
+                "Error preparing record [topic={}, partition={}, offset={}] for DLQ [{}]: {}",
+                consumerRecord.topic(),
+                consumerRecord.partition(),
+                consumerRecord.offset(),
+                info.dlq,
+                dlqError.getMessage(),
+                dlqError
+            );
+            published = false;
+        }
+        if (!published) {
+            retryAfterPublishFailure(consumerRecord);
+            return true;
+        }
+        // Skip the failing record after the DLQ publish succeeds or is not needed
         failProcessingObservation(consumerRecord, e);
-        publishToDlq(e, consumerRecords, consumerRecord);
         handleException(e, consumerRecords, consumerRecord);
         return info.errorStrategy == ErrorStrategyValue.NONE;
+    }
+
+    private void retryAfterPublishFailure(ConsumerRecord<?, ?> consumerRecord) {
+        final TopicPartition topicPartition = getTopicPartition(consumerRecord);
+        kafkaConsumer.seek(topicPartition, consumerRecord.offset());
+        delayRetry(retryTopicPublishRetryDelay(), Collections.singleton(topicPartition));
     }
 
     private boolean scheduleRetry(

@@ -23,6 +23,7 @@ import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.RecordDeserializationException
+import org.apache.kafka.common.errors.RecordTooLargeException
 import org.apache.kafka.common.errors.SerializationException
 import org.apache.kafka.common.header.internals.RecordHeader
 import org.apache.kafka.common.header.internals.RecordHeaders
@@ -123,6 +124,56 @@ class ConsumerStateSingleSpec extends Specification {
                     headerCount(record, 'micronaut-kafka-original-offset') == 1
         }) >> CompletableFuture.completedFuture(null)
         1 * kafkaConsumerProcessor.handleException(_, _)
+    }
+
+    void "sync per record commits past the failed record only if the DLQ publish succeeds (#outcome)"() {
+        given:
+        TopicPartition topicPartition = new TopicPartition('source-topic', 2)
+        ConsumerRecord<?, ?> consumerRecord = new ConsumerRecord<>('source-topic', 2, 7L, 'key', 'value')
+        ConsumerRecords<?, ?> consumerRecords = new ConsumerRecords<>([(topicPartition): [consumerRecord]])
+        Producer<?, ?> kafkaProducer = Mock(Producer)
+        KafkaConsumerProcessor kafkaConsumerProcessor = Mock(KafkaConsumerProcessor) {
+            getBinderRegistry() >> Stub(ConsumerRecordBinderRegistry)
+            interceptRecord(_, consumerRecord) >> consumerRecord
+        }
+        Consumer<?, ?> kafkaConsumer = Mock(Consumer) {
+            subscription() >> Collections.emptySet()
+        }
+        ConsumerStateSingle consumerState = newConsumerStateSingle(
+            kafkaConsumerProcessor,
+            kafkaConsumer,
+            OffsetStrategy.SYNC_PER_RECORD,
+            kafkaListenerAnnotation(),
+            executableMethod { throw new IllegalStateException('boom') }
+        )
+        def result = published ? CompletableFuture.completedFuture(null) :
+            CompletableFuture.failedFuture(new RecordTooLargeException('DLQ record too large'))
+
+        when:
+        consumerState.processRecords(consumerRecords, [:])
+
+        then:
+        1 * kafkaConsumerProcessor.getProducer('group', String, String) >> {
+            if (lookupFailed) {
+                throw new IllegalStateException('Cannot create DLQ producer')
+            }
+            kafkaProducer
+        }
+        (lookupFailed ? 0 : 1) * kafkaProducer.send({ it.topic() == 'errors-dlq' }) >> result
+        (published ? 0 : 1) * kafkaConsumer.seek(topicPartition, 7L)
+        (published ? 0 : 1) * kafkaConsumerProcessor.scheduleTask(consumerState.retryTopicPublishRetryDelay(), _)
+        (published ? 1 : 0) * kafkaConsumer.commitSync({
+            Map<TopicPartition, OffsetAndMetadata> offsets ->
+                offsets[topicPartition]?.offset() == 8L
+        })
+        0 * kafkaConsumer.commitSync(_)
+        (published ? 1 : 0) * kafkaConsumerProcessor.handleException(_, _)
+
+        where:
+        outcome                  | published | lookupFailed
+        'publish succeeded'      | true      | false
+        'send rejected'          | false     | false
+        'producer lookup failed' | false     | true
     }
 
     void "consumer info requires dlq for log and resume strategy"() {
@@ -280,7 +331,13 @@ class ConsumerStateSingleSpec extends Specification {
             poll(_ as Duration) >> { throw exception }
         }
         KafkaConsumerProcessor kafkaConsumerProcessor = Mock()
-        ConsumerStateSingle state = newConsumerStateSingle(kafkaConsumerProcessor, kafkaConsumer)
+        ConsumerStateSingle state = newConsumerStateSingle(
+            kafkaConsumerProcessor,
+            kafkaConsumer,
+            OffsetStrategy.DISABLED,
+            kafkaListenerAnnotation(RESUME_AT_NEXT_RECORD, null),
+            executableMethod()
+        )
 
         when:
         ConsumerRecords<?, ?> records = state.pollRecords(null)
